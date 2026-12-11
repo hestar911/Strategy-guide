@@ -1,0 +1,2872 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>聊天记录攻略分析器 · 从聊天记录里看出去哪玩、玩多久</title>
+<!-- 地图库：腾讯地图 GL JS（与本机 minigis 的 static/index.html 完全一致）
+     加载地址、初始化参数、圆点画法、坐标系转换均照搬 GISProject。
+     没有 Key / 加载失败时，自动降级为内置 SVG 经纬度散点图。 -->
+<script>
+/* 动态加载腾讯地图 GL JS API；Key 与 minigis 共用（config.local.js 里的 tmapKey）。
+ * 缓存加载状态，避免重复插入 script；多回调排队，全部收到同一结果。 */
+function loadTMap(key,callback){
+  if(typeof TMap!=='undefined' && TMap.Map){callback(true);return;}
+  if(window.__tmapLoading){window.__tmapCbs=window.__tmapCbs||[];window.__tmapCbs.push(callback);return;}
+  window.__tmapLoading=true;
+  const s=document.createElement('script');
+  s.src='https://map.qq.com/api/gljs?v=1.exp&key='+encodeURIComponent(key);
+  s.onload=()=>{
+    window.__tmapLoading=false;
+    const ok=(typeof TMap!=='undefined'&&!!TMap.Map);
+    callback(ok);
+    (window.__tmapCbs||[]).forEach(fn=>fn(ok));
+    window.__tmapCbs=[];
+  };
+  s.onerror=()=>{
+    window.__tmapLoading=false;callback(false);
+    (window.__tmapCbs||[]).forEach(fn=>fn(false));
+    window.__tmapCbs=[];
+  };
+  document.head.appendChild(s);
+}
+
+/* WGS84 -> GCJ-02（火星坐标）：照搬 minigis/engine/geo.py 的实现。
+ * 腾讯底图使用 GCJ-02，国内点位不转换会有几百米偏移。
+ * 导出的 GeoJSON 仍保持 WGS84，交给 minigis 在显示时自行转换，避免二次偏移。 */
+const TMAP_A=6378245.0, TMAP_EE=0.00669342162296594323;
+function tmapOutOfChina(lon,lat){return !(72.004<=lon&&lon<=137.8347&&0.8293<=lat&&lat<=55.8271);}
+function tmapTfLat(x,y){
+  let ret=-100.0+2.0*x+3.0*y+0.2*y*y+0.1*x*y+0.2*Math.sqrt(Math.abs(x));
+  ret+=(20.0*Math.sin(6.0*x*Math.PI)+20.0*Math.sin(2.0*x*Math.PI))*2.0/3.0;
+  ret+=(20.0*Math.sin(y*Math.PI)+40.0*Math.sin(y/3.0*Math.PI))*2.0/3.0;
+  ret+=(160.0*Math.sin(y/12.0*Math.PI)+320.0*Math.sin(y*Math.PI/30.0))*2.0/3.0;
+  return ret;
+}
+function tmapTfLon(x,y){
+  let ret=300.0+x+2.0*y+0.1*x*x+0.1*x*y+0.1*Math.sqrt(Math.abs(x));
+  ret+=(20.0*Math.sin(6.0*x*Math.PI)+20.0*Math.sin(2.0*x*Math.PI))*2.0/3.0;
+  ret+=(20.0*Math.sin(x*Math.PI)+40.0*Math.sin(x/3.0*Math.PI))*2.0/3.0;
+  ret+=(150.0*Math.sin(x/12.0*Math.PI)+300.0*Math.sin(x/30.0*Math.PI))*2.0/3.0;
+  return ret;
+}
+function wgs84ToGcj02(lon,lat){
+  if(tmapOutOfChina(lon,lat)) return [lon,lat];
+  let dlat=tmapTfLat(lon-105.0,lat-35.0), dlon=tmapTfLon(lon-105.0,lat-35.0);
+  const radlat=lat/180.0*Math.PI;
+  let magic=1-TMAP_EE*Math.sin(radlat)*Math.sin(radlat);
+  const sqrtmagic=Math.sqrt(magic);
+  dlat=(dlat*180.0)/((TMAP_A*(1-TMAP_EE))/(magic*sqrtmagic)*Math.PI);
+  dlon=(dlon*180.0)/(TMAP_A/sqrtmagic*Math.cos(radlat)*Math.PI);
+  return [lon+dlon,lat+dlat];
+}
+</script>
+<style>
+/* ========== 全局样式变量：统一色彩与圆角，light 主题 ========== */
+:root{
+  --brand:#2563eb;          /* 主色：蓝 */
+  --brand-deep:#1e3a8a;     /* 深蓝，用于渐变起点 */
+  --brand-cyan:#0891b2;     /* 青色，用于渐变终点 */
+  --accent:#f59e0b;         /* 强调色：暖橙 */
+  --bg:#f1f5f9;             /* 页面背景 */
+  --card:#ffffff;           /* 卡片背景 */
+  --ink:#0f172a;            /* 主文字 */
+  --ink-2:#475569;          /* 次文字 */
+  --ink-3:#94a3b8;          /* 弱文字 */
+  --line:#e2e8f0;           /* 描边 */
+  --ok:#16a34a;             /* 正向色（绿地）：用于肯定/正确 */
+  --bad:#dc2626;            /* 负向色（红地）：用于否定/警告 */
+  --shadow:0 6px 24px rgba(15,23,42,.07);
+  --shadow-lg:0 12px 40px rgba(15,23,42,.12);
+  --r:16px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+  background:linear-gradient(160deg,#eef2ff 0%,#f1f5f9 40%,#ecfeff 100%);
+  color:var(--ink);line-height:1.6;min-height:100vh;padding-bottom:60px;
+}
+/* ========== 顶部横幅 ========== */
+.hero{
+  background:linear-gradient(135deg,var(--brand-deep) 0%,var(--brand) 55%,var(--brand-cyan) 100%);
+  color:#fff;padding:34px 24px 46px;position:relative;overflow:hidden;
+}
+.hero::after{
+  content:"";position:absolute;right:-60px;top:-80px;width:320px;height:320px;
+  border-radius:50%;background:rgba(255,255,255,.10);
+}
+.hero-inner{max-width:1320px;margin:0 auto;position:relative;z-index:1}
+.hero h1{font-size:30px;font-weight:800;letter-spacing:.5px;display:flex;align-items:center;gap:12px}
+.hero .logo{
+  width:44px;height:44px;border-radius:12px;background:rgba(255,255,255,.18);
+  display:flex;align-items:center;justify-content:center;flex:none;
+}
+.hero p{margin-top:8px;color:rgba(255,255,255,.86);font-size:15px}
+.hero .badges{margin-top:16px;display:flex;gap:10px;flex-wrap:wrap}
+.hero .badge{
+  background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.25);
+  padding:5px 12px;border-radius:999px;font-size:12.5px;
+}
+/* ========== 主体布局：左侧输入，右侧结果 ========== */
+.app{max-width:1320px;margin:-26px auto 0;padding:0 24px;position:relative;z-index:2}
+.layout{display:grid;grid-template-columns:430px 1fr;gap:22px;align-items:start}
+@media(max-width:980px){.layout{grid-template-columns:1fr}}
+.panel{
+  background:var(--card);border-radius:var(--r);box-shadow:var(--shadow);
+  border:1px solid var(--line);padding:22px;
+}
+.panel.left{position:sticky;top:18px}
+/* ========== 面板标题 ========== */
+.ptitle{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:700;margin-bottom:4px}
+.ptitle .dot{width:8px;height:8px;border-radius:50%;background:var(--brand)}
+.psub{font-size:12.5px;color:var(--ink-3);margin-bottom:16px}
+/* ========== 输入区 ========== */
+textarea{
+  width:100%;min-height:260px;resize:vertical;padding:14px;border-radius:12px;
+  border:1.5px solid var(--line);font-size:13.5px;line-height:1.75;color:var(--ink);
+  background:#f8fafc;font-family:inherit;transition:.2s;
+}
+textarea:focus{outline:none;border-color:var(--brand);background:#fff;box-shadow:0 0 0 4px rgba(37,99,235,.10)}
+textarea::placeholder{color:var(--ink-3)}
+.row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+.btn{
+  border:0;border-radius:10px;padding:10px 16px;font-size:13.5px;font-weight:600;
+  cursor:pointer;transition:.18s;font-family:inherit;display:inline-flex;align-items:center;gap:7px;
+}
+.btn-main{background:linear-gradient(135deg,var(--brand),var(--brand-cyan));color:#fff;flex:1;justify-content:center;box-shadow:0 4px 14px rgba(37,99,235,.25)}
+.btn-main:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(37,99,235,.35)}
+.btn-sub{background:#f1f5f9;color:var(--ink-2);border:1px solid var(--line)}
+.btn-sub:hover{background:#e2e8f0;color:var(--ink)}
+.btn:disabled{opacity:.55;cursor:not-allowed;transform:none}
+.hint{font-size:12px;color:var(--ink-3);margin-top:10px;line-height:1.6}
+/* ========== 折叠设置 ========== */
+details.ai{margin-top:16px;border-top:1px dashed var(--line);padding-top:14px}
+details.ai summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink-2);list-style:none;display:flex;align-items:center;gap:8px}
+details.ai summary::-webkit-details-marker{display:none}
+details.ai summary::before{content:"+";color:var(--brand);font-weight:800;font-size:16px;width:16px;text-align:center}
+details.ai[open] summary::before{content:"−"}
+.ai-body{margin-top:14px;display:grid;gap:10px}
+.ai-body label{font-size:12px;color:var(--ink-2);display:block;margin-bottom:4px}
+.ai-body input{
+  width:100%;padding:9px 11px;border:1.5px solid var(--line);border-radius:9px;
+  font-size:12.5px;font-family:inherit;background:#f8fafc;color:var(--ink);
+}
+.ai-body input:focus{outline:none;border-color:var(--brand);background:#fff}
+.switch{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--ink-2);margin-top:2px}
+.switch input{width:auto;accent-color:var(--brand)}
+.secure{font-size:11.5px;color:var(--ok);margin-top:2px}
+/* ========== 结果区 ========== */
+.empty{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:420px;text-align:center;color:var(--ink-3);gap:14px;
+}
+.empty .big{
+  width:96px;height:96px;border-radius:24px;background:linear-gradient(135deg,#dbeafe,#cffafe);
+  display:flex;align-items:center;justify-content:center;
+}
+.empty h3{color:var(--ink-2);font-size:17px}
+.empty p{font-size:13px;max-width:380px;line-height:1.8}
+/* 概要条 */
+.summary-card{
+  background:linear-gradient(135deg,#eff6ff,#ecfeff);border:1px solid #dbeafe;
+  border-radius:14px;padding:18px 20px;margin-bottom:16px;
+}
+.summary-card .kicker{font-size:12px;color:var(--brand);font-weight:700;letter-spacing:1px}
+.summary-card h2{font-size:25px;margin:4px 0 2px;font-weight:800}
+.summary-card h2 span{color:var(--brand)}
+.summary-card .sub{font-size:13px;color:var(--ink-2)}
+.confidence{margin-top:12px;display:flex;align-items:center;gap:10px;font-size:12px;color:var(--ink-2)}
+.confidence .track{flex:1;height:7px;background:#dbeafe;border-radius:999px;overflow:hidden;max-width:220px}
+.confidence .fill{height:100%;background:linear-gradient(90deg,var(--brand),var(--brand-cyan));border-radius:999px;transition:width .6s}
+/* 信息网格 */
+.info-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.info{
+  background:#f8fafc;border:1px solid var(--line);border-radius:12px;padding:13px 14px;
+}
+.info .label{font-size:11.5px;color:var(--ink-3);margin-bottom:5px;display:flex;align-items:center;gap:5px}
+.info .value{font-size:15px;font-weight:700;color:var(--ink);word-break:break-word}
+.info .value.small{font-size:13px;font-weight:600}
+/* 标签 */
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{background:#eff6ff;color:var(--brand);border:1px solid #dbeafe;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600}
+.chip.alt{background:#fef3c7;color:#b45309;border-color:#fde68a}
+/* 区块标题 */
+.sec-title{font-size:14.5px;font-weight:700;margin:20px 0 10px;display:flex;align-items:center;gap:8px}
+.sec-title .bar{width:3px;height:15px;background:var(--brand);border-radius:2px}
+/* 住宿推荐与预算 */
+.stay-box{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:16px}
+.stay-area{font-size:13px;color:var(--ink-2);margin-bottom:10px}
+.stay-area b{color:var(--brand-deep)}
+.stay-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px}
+.stay-opt{border:1.5px solid var(--line);border-radius:9px;padding:9px 11px;font-size:12px}
+.stay-opt.reco{border-color:var(--brand);background:var(--brand-soft,#eef4ff)}
+.stay-opt .t{font-weight:700;color:var(--ink-1);margin-bottom:3px}
+.stay-opt .p{color:var(--brand-deep);font-weight:700;font-size:14px}
+.stay-opt .d{color:var(--ink-3);font-size:11px;margin-top:3px;line-height:1.5}
+.budget-box{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:16px}
+.budget-row{display:flex;justify-content:space-between;align-items:center;font-size:12.5px;padding:6px 0;border-bottom:1px dashed var(--line)}
+.budget-row:last-child{border-bottom:none}
+.budget-row b{color:var(--brand-deep)}
+.budget-total{background:var(--brand-soft,#eef4ff);border-radius:9px;padding:9px 11px;margin-top:8px;display:flex;justify-content:space-between;font-weight:700;color:var(--brand-deep)}
+.budget-note{font-size:11px;color:var(--ink-3);margin-top:8px;line-height:1.6}
+.scost{color:#b45309;font-size:10.5px;margin-left:6px}
+/* 证据引用 */
+.evidence{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.evidence .ev{
+  padding:10px 14px;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--ink-2);
+  display:flex;gap:10px;align-items:flex-start;
+}
+.evidence .ev:last-child{border-bottom:0}
+.evidence .tag{
+  flex:none;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;margin-top:2px;
+}
+.evidence .tag.pos{background:#dcfce7;color:var(--ok)}
+.evidence .tag.neg{background:#fee2e2;color:var(--bad)}
+.evidence .tag.time{background:#e0e7ff;color:#4338ca}
+.evidence .tag.info{background:#f1f5f9;color:var(--ink-2)}
+.evidence mark{background:#fef08a;color:inherit;padding:0 2px;border-radius:3px}
+/* 行程时间轴 */
+.timeline{position:relative;padding-left:30px;margin-top:4px}
+.timeline::before{
+  content:"";position:absolute;left:9px;top:6px;bottom:6px;width:2px;
+  background:linear-gradient(180deg,var(--brand),var(--brand-cyan));opacity:.35;
+}
+.day{position:relative;margin-bottom:14px}
+.day::before{
+  content:"";position:absolute;left:-26px;top:16px;width:13px;height:13px;border-radius:50%;
+  background:#fff;border:3px solid var(--brand);box-shadow:0 0 0 4px #eff6ff;
+}
+.day-card{background:#fff;border:1px solid var(--line);border-radius:13px;padding:14px 16px;box-shadow:0 2px 10px rgba(15,23,42,.04)}
+.day-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
+.day-head h4{font-size:14px;font-weight:700}
+.day-head .pill{font-size:11px;color:var(--brand);background:#eff6ff;padding:2px 9px;border-radius:999px;font-weight:600}
+.acts{list-style:none;display:grid;gap:6px}
+.acts li{font-size:12.5px;color:var(--ink-2);padding-left:18px;position:relative}
+.acts li::before{content:"›";position:absolute;left:3px;color:var(--brand);font-weight:800;font-size:15px;line-height:1.2}
+.acts li b{color:var(--ink);font-weight:600}
+.meal{margin-top:9px;font-size:12px;color:#b45309;background:#fffbeb;border:1px solid #fef3c7;border-radius:8px;padding:7px 10px}
+.tip{margin-top:7px;font-size:11.5px;color:var(--ink-3)}
+/* 底部操作 */
+.actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
+/* 提示条 */
+.notice{margin-top:14px;font-size:12px;padding:10px 13px;border-radius:9px;background:#f8fafc;border:1px solid var(--line);color:var(--ink-2)}
+.notice.err{background:#fef2f2;border-color:#fecaca;color:var(--bad)}
+.notice.ok{background:#f0fdf4;border-color:#bbf7d0;color:var(--ok)}
+/* 加载遮罩 */
+.loading{display:flex;align-items:center;gap:10px;color:var(--brand);font-size:14px;padding:40px;justify-content:center}
+.spinner{width:20px;height:20px;border:3px solid #dbeafe;border-top-color:var(--brand);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.footer{text-align:center;color:var(--ink-3);font-size:11.5px;margin-top:26px}
+/* ========== 双模式切换 + 手动选点表单 ========== */
+.tabs{display:flex;gap:5px;background:#f1f5f9;padding:4px;border-radius:10px;margin-bottom:16px}
+.tab{flex:1;text-align:center;padding:8px 4px;border-radius:7px;font-size:13px;font-weight:600;color:var(--ink-2);cursor:pointer;transition:.18s;user-select:none}
+.tab:hover{color:var(--brand)}
+.tab.active{background:#fff;color:var(--brand);box-shadow:0 2px 8px rgba(15,23,42,.09)}
+.mode{display:none}
+.mode.active{display:block}
+.field{margin-bottom:13px}
+.field>label{font-size:12px;color:var(--ink-2);display:block;margin-bottom:5px;font-weight:600}
+.field input[type=text],.field input[type=number]{width:100%;padding:9px 11px;border:1.5px solid var(--line);border-radius:9px;font-size:13px;font-family:inherit;color:var(--ink);background:#f8fafc}
+.field input:focus{outline:none;border-color:var(--brand);background:#fff}
+.city-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.city-chip{padding:4px 9px;border:1px solid var(--line);border-radius:8px;font-size:11.5px;cursor:pointer;background:#fff;color:var(--ink-2);transition:.15s}
+.city-chip:hover{border-color:var(--brand);color:var(--brand)}
+.city-chip.sel{background:var(--brand);color:#fff;border-color:var(--brand)}
+.days-row{display:flex;gap:8px;align-items:center}
+.days-row input{width:68px!important;text-align:center;padding:8px!important}
+.quick-days{display:flex;gap:5px;flex:1}
+.quick-days button{flex:1;padding:7px 0;border:1px solid var(--line);background:#fff;border-radius:8px;font-size:12px;color:var(--ink-2);cursor:pointer;font-family:inherit;transition:.15s}
+.quick-days button:hover{border-color:var(--brand);color:var(--brand)}
+.quick-days button.sel{background:#eff6ff;border-color:#bfdbfe;color:var(--brand);font-weight:700}
+.pref-chips{display:flex;flex-wrap:wrap;gap:6px}
+.pref-chip{padding:5px 10px;border-radius:999px;border:1px solid var(--line);font-size:11.5px;cursor:pointer;background:#f8fafc;color:var(--ink-2);transition:.15s;user-select:none}
+.pref-chip.sel{background:#eff6ff;border-color:#bfdbfe;color:var(--brand);font-weight:700}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.manual-note{font-size:11.5px;color:var(--ink-3);margin-top:10px;line-height:1.6}
+/* ========== 详细时间表 ========== */
+.dsum{display:flex;gap:14px;margin:10px 0 8px;font-size:11.5px;color:var(--ink-2);background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:7px 10px;flex-wrap:wrap}
+.dsum b{color:var(--brand)}
+.sched{display:grid;gap:0;margin-top:8px}
+.srow{display:grid;grid-template-columns:82px 1fr auto;gap:8px;align-items:start;padding:7px 0;border-top:1px dashed var(--line)}
+.srow:first-child{border-top:0}
+.stime{font-size:11.5px;font-weight:700;color:var(--brand);font-variant-numeric:tabular-nums;padding-top:1px}
+.sbody b{font-size:12.5px;color:var(--ink);font-weight:600}
+.sdesc{display:block;font-size:11px;color:var(--ink-3);margin-top:2px;line-height:1.5}
+.sdur{font-size:11px;color:var(--ink-2);background:#eff6ff;border:1px solid #dbeafe;padding:2px 8px;border-radius:999px;white-space:nowrap;font-weight:600}
+.stravel{font-size:10.5px;color:#b45309;padding:1px 0 6px 90px;line-height:1.4}
+/* 可选景点池：聊天没提到、用户可点一下就近加入当天 */
+.opt-pool{margin-top:12px;padding:10px;border:1.5px dashed #c7d2fe;background:#f5f7ff;border-radius:9px}
+.opt-title{font-size:11.5px;font-weight:700;color:var(--brand-deep);margin-bottom:8px}
+.opt-title span{font-weight:400;color:var(--ink-3);margin-left:6px}
+.opt-chips{display:flex;flex-wrap:wrap;gap:6px}
+.opt-chip{border:1px solid #c7d2fe;background:#fff;color:var(--brand);font-size:11.5px;padding:5px 10px;border-radius:999px;cursor:pointer;transition:.15s}
+.opt-chip:hover{background:var(--brand);color:#fff;border-color:var(--brand)}
+.opt-chip:disabled{opacity:.45;cursor:default}
+/* ========== 地图 ========== */
+.map-wrap{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#e0f2fe}
+.map-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;background:#fff;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.map-head h4{font-size:13px;font-weight:700}
+.map-head .legend{display:flex;gap:10px;font-size:10.5px;color:var(--ink-2);flex-wrap:wrap}
+.map-head .legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:3px}
+#map{height:340px;width:100%;background:#e0f2fe;cursor:zoom-in;transition:height .2s}
+#map.map-full{position:fixed;inset:0;z-index:9999;height:100vh!important;width:100vw!important;border-radius:0;cursor:zoom-out}
+.map-ctrl{position:absolute;right:10px;top:10px;z-index:1000;display:flex;flex-direction:column;gap:4px}
+.map-ctrl button{width:32px;height:32px;border:1px solid var(--line);background:#fff;color:var(--ink-2);border-radius:8px;font-size:17px;line-height:1;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.12);font-weight:700}
+.map-ctrl button:hover{background:var(--brand);color:#fff}
+.map-stage{position:relative}
+/* 点位名称标签层：腾讯 GL JS 没有 project()/Label API，这里用 Web Mercator
+ * 自己算像素坐标，把名字画在 HTML 覆盖层上，保证每个点都"看得见名字" */
+.map-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:500}
+.map-label{position:absolute;transform:translate(-50%,-100%);white-space:nowrap;
+  font-size:11px;font-weight:700;color:#0f172a;background:rgba(255,255,255,.94);
+  border:1.5px solid currentColor;border-radius:6px;padding:2px 6px;pointer-events:auto;
+  cursor:pointer;box-shadow:0 1px 4px rgba(15,23,42,.18);line-height:1.3}
+.map-label:after{content:'';position:absolute;left:50%;bottom:-5px;width:7px;height:7px;
+  transform:translateX(-50%) rotate(45deg);background:rgba(255,255,255,.94);
+  border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor}
+.map-label.d1{color:#2563eb}.map-label.d2{color:#0891b2}.map-label.d3{color:#d97706}
+.map-label.d4{color:#16a34a}.map-label.d5{color:#9333ea}.map-label.d6{color:#dc2626}
+.map-label.mpos{color:#16a34a}.map-label.mneg{color:#dc2626}.map-label.mneu{color:#64748b}
+.map-label.approx{border-style:dashed;font-weight:600;opacity:.92}
+.map-tip{padding:8px 12px;background:#fff;font-size:11px;color:var(--ink-3);border-top:1px solid var(--line);line-height:1.6}
+.pin-list{display:flex;flex-wrap:wrap;gap:5px;padding:8px 12px;background:#f8fafc;border-top:1px solid var(--line)}
+.pin-item{font-size:10.5px;color:var(--ink-2);background:#fff;border:1px solid var(--line);border-radius:999px;padding:3px 9px;cursor:pointer}
+.pin-item:hover{border-color:var(--brand);color:var(--brand)}
+.pin-item.mention{border-style:dashed;background:#fffbeb}
+.pin-item.mention.s-pos{border-color:var(--ok);color:var(--ok)}
+.pin-item.mention.s-neg{border-color:var(--bad);color:var(--bad)}
+.mention-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.mention-tag{font-size:11px;border-radius:999px;padding:4px 10px;border:1px dashed var(--line);background:#f8fafc;color:var(--ink-2)}
+.mention-tag.s-pos{border-color:var(--ok);color:var(--ok);background:#f0fdf4}
+.mention-tag.s-neg{border-color:var(--bad);color:var(--bad);background:#fef2f2}
+.mention-tag b{font-weight:700}
+</style>
+</head>
+<body>
+
+<!-- ============ 顶部横幅 ============ -->
+<header class="hero">
+  <div class="hero-inner">
+    <h1>
+      <span class="logo">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 21s7-6.3 7-11a7 7 0 1 0-14 0c0 4.7 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/>
+        </svg>
+      </span>
+      聊天记录攻略分析器
+    </h1>
+    <p>粘贴聊天记录自动推断「去哪玩、玩多久」，也可以直接选地点让我做攻略</p>
+    <div class="badges">
+      <span class="badge">双模式 · 聊天分析 / 手动选点</span>
+      <span class="badge">地名 / 时间 / 意图识别</span>
+      <span class="badge">可选 AI 增强</span>
+    </div>
+  </div>
+</header>
+
+<div class="app">
+  <div class="layout">
+
+    <!-- ============ 左侧：输入面板 ============ -->
+    <section class="panel left">
+      <div class="ptitle"><span class="dot"></span>输入你的需求</div>
+      <div class="psub">可以从聊天记录推断，也可以直接选地点让我做攻略</div>
+
+      <div class="tabs">
+        <div class="tab active" data-mode="chat">聊天记录分析</div>
+        <div class="tab" data-mode="manual">直接选地点</div>
+      </div>
+
+      <!-- 模式一：从聊天记录推断 -->
+      <div class="mode active" id="modeChat">
+        <textarea id="chatInput" placeholder="把聊天记录粘贴到这里，例如：&#10;&#10;小林：放假出去玩吧，我想去成都吃火锅&#10;阿May：成都不错，玩三天两晚怎么样&#10;小林：行就这么定了，五一下旬去，人均2000以内"></textarea>
+
+        <div class="field" style="margin-top:12px">
+          <label>指定候选地点（可选 · 可多选，选定后只在这些地点里做决定）</label>
+          <input type="text" id="pinDest" placeholder="例如：成都, 重庆（留空则自动从聊天记录识别）">
+          <div class="city-chips" id="pinCityChips"></div>
+          <div class="manual-note" style="margin-top:6px">点选城市加入/移出候选；多个用逗号分隔。天数、时间、同行、预算仍从聊天记录提取。</div>
+        </div>
+
+        <div class="row">
+          <button class="btn btn-main" id="analyzeBtn">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 3l14 9-14 9V3z"/></svg>
+            开始分析
+          </button>
+          <button class="btn btn-sub" id="demoBtn">填入示例</button>
+          <button class="btn btn-sub" id="clearBtn">清空</button>
+        </div>
+        <div class="row">
+          <label class="btn btn-sub" style="cursor:pointer">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4m0 0L7 9m5-5l5 5M4 17v3h16v-3"/></svg>
+            选择 txt 文件
+            <input type="file" id="fileInput" accept=".txt,text/plain" hidden>
+          </label>
+        </div>
+        <div class="hint">拖拽 .txt 文件到文本框也可以直接导入。分析完全在本机浏览器完成。</div>
+      </div>
+
+      <!-- 模式二：直接选择地点做攻略 -->
+      <div class="mode" id="modeManual">
+        <div class="field">
+          <label>目的地（可点选城市，也可直接输入任意地点）</label>
+          <input type="text" id="manualDest" placeholder="例如：成都、大理、日本京都">
+          <div class="city-chips" id="cityChips"></div>
+        </div>
+        <div class="field">
+          <label>玩几天</label>
+          <div class="days-row">
+            <input type="number" id="manualDays" value="3" min="1" max="15">
+            <div class="quick-days">
+              <button type="button" data-d="2">2天</button>
+              <button type="button" data-d="3" class="sel">3天</button>
+              <button type="button" data-d="5">5天</button>
+              <button type="button" data-d="7">7天</button>
+            </div>
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="field"><label>时间（可不填）</label><input type="text" id="manualTime" placeholder="五一假期、10月中旬"></div>
+          <div class="field"><label>同行（可不填）</label><input type="text" id="manualCompanions" placeholder="朋友、带娃…"></div>
+        </div>
+        <div class="field"><label>预算（可不填）</label><input type="text" id="manualBudget" placeholder="例如：人均2000"></div>
+        <div class="field">
+          <label>偏好（可多选）</label>
+          <div class="pref-chips" id="prefChips"></div>
+        </div>
+        <button class="btn btn-main" id="genBtn" style="width:100%;justify-content:center">生成攻略</button>
+        <div class="manual-note">内置城市会按当地景点/美食库生成行程；其他地点生成通用框架。开启下方 AI 增强可获得更贴合的内容。</div>
+      </div>
+
+      <!-- 可选 AI 增强设置 -->
+      <details class="ai" id="aiBox">
+        <summary>AI 增强设置（可选，默认关闭）</summary>
+        <div class="ai-body">
+          <div>
+            <label>API 地址（OpenAI 兼容格式）</label>
+            <input type="text" id="apiUrl" placeholder="https://api.openai.com/v1/chat/completions">
+          </div>
+          <div>
+            <label>模型名</label>
+            <input type="text" id="apiModel" placeholder="gpt-4o-mini / deepseek-chat">
+          </div>
+          <div>
+            <label>API Key</label>
+            <input type="password" id="apiKey" placeholder="sk-...">
+          </div>
+          <label class="switch"><input type="checkbox" id="useAI"> 使用 AI 增强分析（更懂模糊讨论）</label>
+          <div class="secure">Key 只保存在本机浏览器 localStorage，不会上传到任何服务器。</div>
+        </div>
+      </details>
+
+      <!-- 腾讯地图 Key 设置（与本机 minigis 共用一套） -->
+      <details class="ai" id="tmapBox" style="margin-top:12px">
+        <summary>地图设置（腾讯地图 · 与 minigis 同款）</summary>
+        <div class="ai-body">
+          <div>
+            <label>腾讯地图 Key（已预填你 minigis 的 key，国内底图无需偏移）</label>
+            <input type="text" id="tmapKey" placeholder="https://lbs.qq.com 申请的 Key">
+          </div>
+          <div>
+            <label>minigis 服务地址（你的小型GIS系统）</label>
+            <input type="text" id="gisUrl" placeholder="http://127.0.0.1:8000">
+          </div>
+          <div class="secure" style="color:var(--ink-3)">minigis 需先运行「启动.bat」。推送用到它的 /api/import 接口；Key 与地址只存在本机浏览器。</div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ============ 右侧：结果面板 ============ -->
+    <section class="panel right" id="resultPanel">
+      <div class="empty" id="emptyState">
+        <div class="big">
+          <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h18M3 12h18M3 18h12"/><circle cx="19" cy="18" r="2"/>
+          </svg>
+        </div>
+        <h3>等待输入</h3>
+        <p>左侧可粘贴聊天记录自动分析，或切换到「直接选地点」填入目的地和天数，我会生成一份可直接使用的分天行程。</p>
+      </div>
+      <div id="resultContent" style="display:none"></div>
+    </section>
+
+  </div>
+  <div class="footer">聊天记录攻略分析器 · 本地运行，数据不出浏览器</div>
+</div>
+
+<!-- 本地私有配置（腾讯地图 Key 等）：该文件被 .gitignore 排除，不进公开仓库。
+     文件不存在时浏览器只会静默忽略，页面上手动填 Key 即可。 -->
+<script src="config.local.js" onerror="void 0"></script>
+
+<script>
+/* =====================================================================
+ * 聊天记录攻略分析器 —— 全部逻辑在浏览器本地运行
+ * 结构：① 数据字典 ② 文本解析 ③ 本地分析引擎 ④ 行程生成
+ *      ⑤ 渲染层 ⑥ AI 增强 ⑦ 事件绑定
+ * ===================================================================== */
+
+/* -------------------- ① 数据字典：城市库 -------------------- */
+/* 每个城市包含：别名（用于匹配）、景点池、美食池、标签。
+ * 城市名命中后，景点池用于自动生成分天行程。 */
+const CITY_DB = {
+  '成都':{alias:['成都','蓉城'],spots:['宽窄巷子','锦里古街','武侯祠','杜甫草堂','大熊猫繁育研究基地','都江堰','青城山','春熙路太古里','人民公园','三星堆博物馆','洛带古镇','西岭雪山'],food:['火锅','串串香','担担面','钟水饺','龙抄手','冒菜','甜水面'],tags:['美食','熊猫','休闲','古镇']},
+  '重庆':{alias:['重庆','山城','渝'],spots:['洪崖洞','解放碑','磁器口古镇','李子坝轻轨穿楼','长江索道','鹅岭二厂','武隆天生三桥','大足石刻','南山一棵树','十八梯'],food:['火锅','小面','酸辣粉','江湖菜','烤鱼','冰粉'],tags:['美食','夜景','山城','拍照']},
+  '杭州':{alias:['杭州','杭城'],spots:['西湖','灵隐寺','西溪湿地','宋城','河坊街','千岛湖','九溪烟树','龙井村','京杭大运河','良渚古城遗址'],food:['西湖醋鱼','龙井虾仁','片儿川','葱包桧','定胜糕'],tags:['湖景','人文','休闲','拍照']},
+  '西安':{alias:['西安','长安'],spots:['兵马俑','大雁塔','古城墙','回民街','陕西历史博物馆','华清宫','大唐不夜城','钟鼓楼','华山','碑林'],food:['肉夹馍','羊肉泡馍','凉皮','biangbiang面','甑糕'],tags:['古迹','历史','美食','拍照']},
+  '北京':{alias:['北京','帝都','京城'],spots:['故宫','天安门','八达岭长城','颐和园','天坛','什刹海','南锣鼓巷','798艺术区','国家博物馆','圆明园'],food:['北京烤鸭','炸酱面','豆汁焦圈','铜锅涮肉','驴打滚'],tags:['古迹','博物馆','历史','美食']},
+  '上海':{alias:['上海','魔都','沪'],spots:['外滩','东方明珠','豫园','田子坊','新天地','上海迪士尼','朱家角古镇','武康路','上海博物馆','南京路'],food:['小笼包','生煎','本帮菜','葱油拌面','蟹粉豆腐'],tags:['都市','夜景','购物','迪士尼']},
+  '厦门':{alias:['厦门','鹭岛'],spots:['鼓浪屿','环岛路','曾厝垵','南普陀寺','厦门大学','沙坡尾','集美学村','植物园','观音山'],food:['沙茶面','海蛎煎','土笋冻','花生汤','姜母鸭'],tags:['海边','小清新','拍照','休闲']},
+  '三亚':{alias:['三亚'],spots:['亚龙湾','海棠湾','天涯海角','南山文化旅游区','蜈支洲岛','大东海','第一市场','千古情景区','后海村'],food:['海鲜','文昌鸡','清补凉','抱罗粉','椰子饭'],tags:['海边','度假','潜水','亲子']},
+  '丽江':{alias:['丽江'],spots:['丽江古城','玉龙雪山','蓝月谷','束河古镇','白沙古镇','拉市海','泸沽湖','黑龙潭'],food:['腊排骨火锅','纳西烤鱼','鸡豆凉粉','黑山羊火锅'],tags:['古镇','雪山','拍照','休闲']},
+  '大理':{alias:['大理'],spots:['洱海','大理古城','苍山','喜洲古镇','双廊古镇','崇圣寺三塔','才村','沙溪古镇'],food:['酸辣鱼','乳扇','喜洲粑粑','野生菌火锅'],tags:['洱海','古镇','拍照','骑行']},
+  '桂林':{alias:['桂林'],spots:['漓江','阳朔西街','象鼻山','龙脊梯田','遇龙河','十里画廊','银子岩','两江四湖'],food:['桂林米粉','啤酒鱼','荔浦芋扣肉','油茶'],tags:['山水','自然','拍照']},
+  '张家界':{alias:['张家界','武陵源'],spots:['张家界国家森林公园','天门山','玻璃栈道','袁家界','金鞭溪','黄龙洞','宝峰湖'],food:['三下锅','土家腊肉','葛根粉','酸萝卜'],tags:['山水','徒步','玻璃栈道']},
+  '青岛':{alias:['青岛','岛城'],spots:['栈桥','八大关','五四广场','崂山','金沙滩','德国总督楼','小麦岛','啤酒博物馆','信号山'],food:['青岛啤酒','海鲜烧烤','鲅鱼水饺','排骨米饭','甜沫'],tags:['海边','啤酒','拍照','休闲']},
+  '南京':{alias:['南京','金陵'],spots:['中山陵','夫子庙秦淮河','明孝陵','南京博物院','总统府','玄武湖','老门东','牛首山','栖霞山'],food:['盐水鸭','鸭血粉丝汤','小笼包','皮肚面','桂花糖芋苗'],tags:['古迹','历史','博物馆','美食']},
+  '苏州':{alias:['苏州','姑苏'],spots:['拙政园','苏州博物馆','平江路','虎丘','山塘街','留园','同里古镇','周庄古镇','金鸡湖'],food:['苏式面','松鼠桂鱼','响油鳝糊','桂花糕','大闸蟹'],tags:['园林','古镇','人文','拍照']},
+  '长沙':{alias:['长沙','星城'],spots:['橘子洲','岳麓山','岳麓书院','五一广场','湖南省博物院','太平老街','超级文和友','火宫殿','梅溪湖'],food:['臭豆腐','口味虾','糖油粑粑','剁椒鱼头','茶颜悦色'],tags:['美食','夜生活','人文']},
+  '武汉':{alias:['武汉','江城'],spots:['黄鹤楼','东湖','湖北省博物馆','武汉大学','户部巷','江汉路','昙华林','归元寺','木兰草原'],food:['热干面','豆皮','武昌鱼','藕汤','面窝'],tags:['江景','人文','美食']},
+  '昆明':{alias:['昆明','春城'],spots:['滇池','翠湖','云南民族村','石林','西山龙门','斗南花市','金马碧鸡坊','九乡'],food:['过桥米线','汽锅鸡','野生菌','鲜花饼','豆花米线'],tags:['花城','气候宜人','自然']},
+  '哈尔滨':{alias:['哈尔滨','冰城'],spots:['中央大街','圣索菲亚教堂','冰雪大世界','松花江','太阳岛','伏尔加庄园','亚布力滑雪场','防洪纪念塔'],food:['红肠','锅包肉','马迭尔冰棍','俄式西餐','铁锅炖'],tags:['冰雪','异域','滑雪','拍照']},
+  '拉萨':{alias:['拉萨','日光城'],spots:['布达拉宫','大昭寺','八廓街','罗布林卡','哲蚌寺','纳木错','羊卓雍措','色拉寺'],food:['酥油茶','糌粑','牦牛肉','藏面','青稞酒'],tags:['高原','人文','信仰','雪山']},
+  '广州':{alias:['广州','羊城','穗'],spots:['广州塔','沙面','陈家祠','越秀公园','珠江夜游','长隆旅游度假区','上下九','白云山','广东省博物馆'],food:['早茶','点都德','肠粉','云吞面','烧鹅','双皮奶'],tags:['美食','都市','早茶','亲子']},
+  '深圳':{alias:['深圳','鹏城'],spots:['深圳湾','世界之窗','欢乐港湾','东部华侨城','大梅沙','南头古城','莲花山','锦绣中华','仙湖植物园'],food:['客家菜','潮汕牛肉火锅','海鲜','港式茶餐厅'],tags:['都市','海边','亲子','现代']},
+  '香港':{alias:['香港','HK','港岛'],spots:['维多利亚港','太平山顶','迪士尼乐园','海洋公园','尖沙咀','铜锣湾','中环','天星小轮','南丫岛'],food:['港式点心','云吞面','菠萝油','烧腊','丝袜奶茶'],tags:['都市','购物','夜景','迪士尼']},
+  '九寨沟':{alias:['九寨沟'],spots:['九寨沟风景区','诺日朗瀑布','五花海','长海','黄龙风景区','川主寺','松潘古城'],food:['藏式火锅','牦牛肉','青稞饼','洋芋糍粑'],tags:['山水','自然','摄影']},
+  '泰山':{alias:['泰山','泰安'],spots:['泰山风景区','十八盘','南天门','岱庙','泰山日出','天街'],food:['煎饼卷大葱','泰山豆腐宴','赤鳞鱼'],tags:['登山','日出','人文']},
+  '黄山':{alias:['黄山','徽州'],spots:['黄山风景区','迎客松','光明顶','西海大峡谷','宏村','西递','屯溪老街','新安江'],food:['臭鳜鱼','毛豆腐','黄山烧饼','徽州火腿'],tags:['山水','登山','徽派','摄影']},
+  '洛阳':{alias:['洛阳','神都'],spots:['龙门石窟','白马寺','洛阳博物馆','隋唐洛阳城','老君山','丽景门','关林','牡丹园'],food:['洛阳水席','牛肉汤','不翻汤','牡丹燕菜'],tags:['古迹','牡丹','历史']},
+  '泉州':{alias:['泉州','刺桐'],spots:['开元寺','西街','清净寺','关岳庙','洛阳桥','蟳埔村','崇武古城','清源山'],food:['面线糊','姜母鸭','土笋冻','牛肉羹','四果汤'],tags:['海丝','人文','美食','拍照']},
+  '潮汕':{alias:['潮汕','潮州','汕头'],spots:['潮州古城','广济桥','牌坊街','南澳岛','小公园','开元寺','汕头旅社','龙眼南路'],food:['牛肉火锅','粿条','生腌','蚝烙','工夫茶','卤鹅'],tags:['美食','古城','海岛']}
+};
+
+/* 景点库：当聊天里只提到景点名时，也能推断目的地 */
+const SPOT_TO_CITY = {
+  '故宫':'北京','天安门':'北京','长城':'北京','颐和园':'北京','天坛':'北京','什刹海':'北京','南锣鼓巷':'北京','环球影城':'北京',
+  '外滩':'上海','东方明珠':'上海','迪士尼':'上海','豫园':'上海','武康路':'上海','田子坊':'上海',
+  '兵马俑':'西安','大雁塔':'西安','大唐不夜城':'西安','回民街':'西安','华山':'西安',
+  '西湖':'杭州','灵隐寺':'杭州','西溪湿地':'杭州','宋城':'杭州','千岛湖':'杭州',
+  '鼓浪屿':'厦门','环岛路':'厦门','曾厝垵':'厦门','南普陀':'厦门',
+  '亚龙湾':'三亚','海棠湾':'三亚','蜈支洲岛':'三亚','天涯海角':'三亚','大东海':'三亚',
+  '洪崖洞':'重庆','解放碑':'重庆','磁器口':'重庆','长江索道':'重庆','武隆':'重庆',
+  '宽窄巷子':'成都','锦里':'成都','都江堰':'成都','青城山':'成都','大熊猫基地':'成都','熊猫基地':'成都','春熙路':'成都','三星堆':'成都',
+  '丽江古城':'丽江','玉龙雪山':'丽江','泸沽湖':'丽江','蓝月谷':'丽江',
+  '洱海':'大理','大理古城':'大理','苍山':'大理','双廊':'大理','喜洲':'大理',
+  '漓江':'桂林','阳朔':'桂林','龙脊梯田':'桂林','遇龙河':'桂林',
+  '天门山':'张家界','玻璃栈道':'张家界','袁家界':'张家界',
+  '栈桥':'青岛','八大关':'青岛','崂山':'青岛','五四广场':'青岛','金沙滩':'青岛',
+  '中山陵':'南京','夫子庙':'南京','秦淮河':'南京','南京博物院':'南京','总统府':'南京',
+  '拙政园':'苏州','平江路':'苏州','山塘街':'苏州','虎丘':'苏州','周庄':'苏州','同里':'苏州',
+  '橘子洲':'长沙','岳麓山':'长沙','五一广场':'长沙','茶颜悦色':'长沙',
+  '黄鹤楼':'武汉','东湖':'武汉','户部巷':'武汉',
+  '中央大街':'哈尔滨','冰雪大世界':'哈尔滨','索菲亚':'哈尔滨','亚布力':'哈尔滨',
+  '布达拉宫':'拉萨','大昭寺':'拉萨','八廓街':'拉萨','纳木错':'拉萨',
+  '广州塔':'广州','沙面':'广州','长隆':'广州','越秀公园':'广州',
+  '深圳湾':'深圳','世界之窗':'深圳','大梅沙':'深圳','欢乐港湾':'深圳',
+  '维多利亚港':'香港','太平山顶':'香港','尖沙咀':'香港','海洋公园':'香港',
+  '龙门石窟':'洛阳','白马寺':'洛阳','老君山':'洛阳','丽景门':'洛阳',
+  '开元寺':'泉州','西街':'泉州','蟳埔':'泉州','清净寺':'泉州',
+  '广济桥':'潮州','牌坊街':'潮州','南澳岛':'汕头','小公园':'汕头'
+};
+
+/* 城市中心经纬度（WGS84，[经度,纬度]）：用于地图标注与 GeoJSON 导出。
+ * 景点坐标以城市中心为基准做小幅确定性偏移，保证同一城市内点位分散可见。 */
+const CITY_COORD = {
+  '成都':[104.07,30.67],'重庆':[106.55,29.56],'杭州':[120.15,30.27],'西安':[108.94,34.34],
+  '北京':[116.41,39.90],'上海':[121.47,31.23],'厦门':[118.08,24.48],'三亚':[109.51,18.25],
+  '丽江':[100.23,26.87],'大理':[100.23,25.61],'桂林':[110.29,25.27],'张家界':[110.48,29.12],
+  '青岛':[120.38,36.07],'南京':[118.80,32.06],'苏州':[120.59,31.30],'长沙':[112.94,28.23],
+  '武汉':[114.30,30.59],'昆明':[102.83,24.88],'哈尔滨':[126.53,45.80],'拉萨':[91.13,29.65],
+  '广州':[113.26,23.13],'深圳':[114.06,22.54],'香港':[114.17,22.32],'九寨沟':[103.92,33.25],
+  '泰山':[117.10,36.20],'黄山':[118.34,29.72],'洛阳':[112.45,34.62],'泉州':[118.68,24.87],
+  '潮汕':[116.62,23.35]
+};
+
+/* 少数知名景点的真实坐标；其余景点用城市中心+偏移近似 */
+const SPOT_COORD = {
+  '故宫':[116.397,39.917],'天安门':[116.397,39.908],'八达岭长城':[116.016,40.356],'颐和园':[116.275,39.999],
+  '外滩':[121.490,31.240],'东方明珠':[121.500,31.240],'上海迪士尼':[121.657,31.143],'豫园':[121.492,31.227],
+  '兵马俑':[109.278,34.385],'大雁塔':[108.964,34.218],'大唐不夜城':[108.968,34.215],'回民街':[108.945,34.266],
+  '西湖':[120.149,30.247],'灵隐寺':[120.098,30.242],'西溪湿地':[120.065,30.268],'宋城':[120.109,30.196],
+  '鼓浪屿':[118.067,24.447],'环岛路':[118.166,24.436],'曾厝垵':[118.119,24.424],'南普陀寺':[118.098,24.436],
+  '亚龙湾':[109.642,18.222],'海棠湾':[109.730,18.310],'蜈支洲岛':[109.758,18.302],'天涯海角':[109.406,18.300],
+  '洪崖洞':[106.583,29.565],'解放碑':[106.577,29.563],'磁器口古镇':[106.454,29.583],'长江索道':[106.583,29.559],
+  '宽窄巷子':[104.055,30.669],'锦里古街':[104.049,30.648],'武侯祠':[104.047,30.646],'杜甫草堂':[104.028,30.664],
+  '大熊猫繁育研究基地':[104.146,30.734],'都江堰':[103.618,31.002],'青城山':[103.571,30.901],'春熙路太古里':[104.083,30.657],
+  '丽江古城':[100.234,26.874],'玉龙雪山':[100.176,27.099],'蓝月谷':[100.180,27.060],'泸沽湖':[100.779,27.707],
+  '洱海':[100.190,25.716],'大理古城':[100.225,25.606],'苍山':[100.107,25.614],'双廊古镇':[100.183,25.906],
+  '漓江':[110.468,25.000],'阳朔西街':[110.496,24.779],'象鼻山':[110.289,25.262],'龙脊梯田':[110.110,25.802],
+  '张家界国家森林公园':[110.434,29.325],'天门山':[110.479,29.117],'黄龙洞':[110.422,29.333],
+  '栈桥':[120.383,36.054],'八大关':[120.358,36.051],'五四广场':[120.386,36.070],'崂山':[120.632,36.160],
+  '中山陵':[118.850,32.061],'夫子庙秦淮河':[118.788,32.021],'南京博物院':[118.817,32.046],'总统府':[118.797,32.047],
+  '拙政园':[120.629,31.323],'苏州博物馆':[120.628,31.318],'平江路':[120.630,31.326],'山塘街':[120.587,31.312],
+  '橘子洲':[112.933,28.180],'岳麓山':[112.936,28.182],'湖南省博物院':[112.939,28.211],'五一广场':[112.938,28.195],
+  '黄鹤楼':[114.307,30.546],'东湖':[114.393,30.545],'湖北省博物馆':[114.398,30.549],
+  '中央大街':[126.635,45.771],'圣索菲亚教堂':[126.626,45.769],'冰雪大世界':[126.654,45.784],'太阳岛':[126.629,45.784],
+  '布达拉宫':[91.117,29.658],'大昭寺':[91.131,29.653],'八廓街':[91.134,29.653],'纳木错':[90.617,30.708],
+  '广州塔':[113.324,23.106],'沙面':[113.243,23.107],'陈家祠':[113.245,23.129],'白云山':[113.271,23.187],
+  '深圳湾':[113.993,22.521],'世界之窗':[113.981,22.543],'大梅沙':[114.298,22.594],'莲花山':[114.059,22.560],
+  '维多利亚港':[114.169,22.295],'太平山顶':[114.150,22.275],'尖沙咀':[114.172,22.297],'海洋公园':[114.154,22.249],
+  '龙门石窟':[112.470,34.558],'白马寺':[112.598,34.723],'洛阳博物馆':[112.444,34.663],'老君山':[111.659,33.737],
+  '开元寺':[118.583,24.916],'西街':[118.590,24.916],'清净寺':[118.596,24.914],'蟳埔村':[118.653,24.880],
+  '广济桥':[116.642,23.658],'牌坊街':[116.639,23.660],'南澳岛':[117.151,23.422],'小公园':[116.681,23.354]
+};
+
+/* 补全城市库里其余景点的真实经纬度（消除"编造偏移坐标"导致的标错）。
+ * 坐标来自各地标公开地理位置，精确到小数点后 3 位（约百米级），足以正确上图。 */
+Object.assign(SPOT_COORD,{
+  // 成都
+  '人民公园':[104.061,30.661],'三星堆博物馆':[104.201,31.003],'洛带古镇':[104.231,30.647],'西岭雪山':[103.508,30.821],
+  // 重庆
+  '李子坝轻轨穿楼':[106.551,29.560],'鹅岭二厂':[106.556,29.563],'武隆天生三桥':[107.785,29.376],'大足石刻':[105.703,29.702],'南山一棵树':[106.649,29.524],'十八梯':[106.583,29.558],
+  // 杭州
+  '河坊街':[120.168,30.241],'千岛湖':[119.058,29.605],'九溪烟树':[120.113,30.210],'龙井村':[120.105,30.228],'京杭大运河':[120.145,30.285],'良渚古城遗址':[120.001,30.393],
+  // 西安
+  '古城墙':[108.945,34.265],'陕西历史博物馆':[108.951,34.225],'华清宫':[109.212,34.834],'钟鼓楼':[108.946,34.261],'华山':[110.099,34.578],'碑林':[108.954,34.254],
+  // 北京
+  '天坛':[116.407,39.882],'什刹海':[116.385,39.940],'南锣鼓巷':[116.403,39.938],'798艺术区':[116.495,39.984],'国家博物馆':[116.403,39.904],'圆明园':[116.298,40.008],
+  // 上海
+  '田子坊':[121.469,31.209],'新天地':[121.473,31.219],'朱家角古镇':[121.050,31.112],'武康路':[121.438,31.205],'上海博物馆':[121.475,31.228],'南京路':[121.478,31.236],
+  // 厦门
+  '厦门大学':[118.100,24.436],'沙坡尾':[118.093,24.435],'集美学村':[118.101,24.573],'植物园':[118.088,24.444],'观音山':[118.192,24.476],
+  // 三亚
+  '南山文化旅游区':[109.162,18.301],'大东海':[109.516,18.229],'第一市场':[109.510,18.252],'千古情景区':[109.511,18.310],'后海村':[109.742,18.305],
+  // 丽江
+  '束河古镇':[100.213,26.925],'白沙古镇':[100.208,26.966],'拉市海':[100.145,26.874],'黑龙潭':[100.233,26.886],
+  // 大理
+  '喜洲古镇':[100.141,25.851],'崇圣寺三塔':[100.148,25.705],'才村':[100.196,25.742],'沙溪古镇':[99.856,26.318],
+  // 桂林
+  '遇龙河':[110.476,24.806],'十里画廊':[110.488,24.762],'银子岩':[110.484,24.672],'两江四湖':[110.293,25.273],
+  // 张家界
+  '玻璃栈道':[110.478,29.116],'袁家界':[110.428,29.340],'金鞭溪':[110.421,29.322],'宝峰湖':[110.411,29.316],
+  // 青岛
+  '金沙滩':[120.221,35.957],'德国总督楼':[120.356,36.054],'小麦岛':[120.463,36.055],'啤酒博物馆':[120.375,36.067],'信号山':[120.382,36.065],
+  // 南京
+  '明孝陵':[118.842,32.057],'玄武湖':[118.797,32.079],'老门东':[118.791,32.013],'牛首山':[118.786,31.859],'栖霞山':[118.958,32.150],
+  // 苏州
+  '虎丘':[120.573,31.342],'留园':[120.595,31.317],'同里古镇':[120.715,31.157],'周庄古镇':[120.846,31.119],'金鸡湖':[120.677,31.318],
+  // 长沙
+  '岳麓书院':[112.935,28.180],'太平老街':[112.937,28.195],'超级文和友':[112.939,28.196],'火宫殿':[112.938,28.194],'梅溪湖':[112.895,28.199],
+  // 武汉
+  '武汉大学':[114.365,30.538],'户部巷':[114.307,30.546],'江汉路':[114.286,30.585],'昙华林':[114.311,30.556],'归元寺':[114.271,30.550],'木兰草原':[114.480,31.108],
+  // 昆明
+  '滇池':[102.700,25.041],'翠湖':[102.707,25.051],'云南民族村':[102.687,25.032],'石林':[103.352,24.811],'西山龙门':[102.634,25.041],'斗南花市':[102.752,24.917],'金马碧鸡坊':[102.712,25.045],'九乡':[103.526,25.114],
+  // 哈尔滨
+  '松花江':[126.620,45.780],'伏尔加庄园':[126.705,45.720],'亚布力滑雪场':[128.414,44.795],'防洪纪念塔':[126.632,45.782],
+  // 拉萨
+  '罗布林卡':[91.117,29.652],'哲蚌寺':[91.103,29.680],'羊卓雍措':[90.650,28.917],'色拉寺':[91.132,29.705],
+  // 广州
+  '越秀公园':[113.268,23.138],'珠江夜游':[113.275,23.108],'长隆旅游度假区':[113.380,22.991],'上下九':[113.243,23.122],'广东省博物馆':[113.321,23.119],
+  // 深圳
+  '欢乐港湾':[113.879,22.540],'东部华侨城':[114.271,22.640],'南头古城':[113.925,22.540],'锦绣中华':[113.992,22.540],'仙湖植物园':[114.158,22.578],
+  // 香港
+  '迪士尼乐园':[114.042,22.313],'铜锣湾':[114.194,22.281],'中环':[114.158,22.282],'天星小轮':[114.170,22.294],'南丫岛':[114.135,22.205],
+  // 九寨沟
+  '九寨沟风景区':[103.924,33.254],'诺日朗瀑布':[103.928,33.245],'五花海':[103.930,33.258],'长海':[103.918,33.272],'黄龙风景区':[103.847,32.747],'川主寺':[103.593,32.778],'松潘古城':[103.600,32.648],
+  // 泰山
+  '泰山风景区':[117.101,36.256],'十八盘':[117.102,36.235],'南天门':[117.101,36.237],'岱庙':[117.132,36.198],'泰山日出':[117.105,36.254],'天街':[117.101,36.240],
+  // 黄山
+  '黄山风景区':[118.168,30.133],'迎客松':[118.166,30.132],'光明顶':[118.163,30.128],'西海大峡谷':[118.150,30.130],'宏村':[117.987,29.940],'西递':[117.934,29.912],'屯溪老街':[118.334,29.717],'新安江':[118.337,29.718],
+  // 洛阳
+  '隋唐洛阳城':[112.452,34.681],'丽景门':[112.456,34.680],'关林':[112.482,34.673],'牡丹园':[112.453,34.687],
+  // 泉州
+  '关岳庙':[118.592,24.914],'洛阳桥':[118.674,24.956],'崇武古城':[118.922,25.203],'清源山':[118.560,24.943],
+  // 潮汕
+  '潮州古城':[116.625,23.660],'汕头旅社':[116.681,23.352],'龙眼南路':[116.690,23.355]
+});
+
+/* 景点名归一化：去掉"繁育研究/风景区/古镇/基地"等修饰词，
+ * 让聊天里的简称（大熊猫基地）也能命中标准名（大熊猫繁育研究基地）。 */
+const SPOT_FILLERS=['繁育研究','繁育','研究','风景名胜区','风景区','景区','旅游度假区','旅游区','度假区','文化','博物','古镇','古城','基地','公园','遗址','步行街'];
+function normalizeSpotName(s){
+  let t=String(s||'');
+  SPOT_FILLERS.forEach(f=>{t=t.split(f).join('');});
+  return t;
+}
+/* 在精确坐标库里查找与 name 对应的标准名；找不到返回 null */
+function matchSpotKey(name){
+  if(!name) return null;
+  if(SPOT_COORD[name]) return name;
+  const keys=Object.keys(SPOT_COORD);
+  // ① 直接包含
+  let hit=keys.find(k=>k.length>=2&&name.length>=2&&(name.includes(k)||k.includes(name)));
+  if(hit) return hit;
+  // ② 去掉修饰词后再比
+  const n=normalizeSpotName(name);
+  if(n.length>=2){
+    hit=keys.find(k=>{const nk=normalizeSpotName(k);return nk.length>=2&&(nk===n||nk.includes(n)||n.includes(nk));});
+    if(hit) return hit;
+  }
+  // ③ 前三字相同（大熊猫基地 ↔ 大熊猫繁育研究基地）
+  if(name.length>=3){
+    const p=name.slice(0,3);
+    hit=keys.find(k=>k.length>=3&&k.slice(0,3)===p);
+    if(hit) return hit;
+  }
+  return null;
+}
+/* 根据景点名/城市名取经纬度：优先真实坐标，无法核实则只回退城市中心并标记 approximate */
+function getSpotCoord(spot,city){
+  // 1) 精确匹配
+  if(SPOT_COORD[spot]) return SPOT_COORD[spot];
+  // 2) 别名/归一化匹配（避免简称直接掉到城市中心被标错）
+  const key=matchSpotKey(spot);
+  if(key) return SPOT_COORD[key];
+  // 3) 无法核实：不再编造随机偏移（那会把点标错地方）。
+  //    退回城市真实中心，由调用方标记 approximate ≈ 图上画空心点提示"位置约略"。
+  return CITY_COORD[city]||null;
+}
+/* 判断某活动是否有精确坐标（用于地图区分实心/空心点，避免误导） */
+function hasExactCoord(name,city){
+  if(SPOT_COORD[name]) return true;
+  return !!matchSpotKey(name);
+}
+
+/* 肯定/否定词：用于判断某个目的地是"最终决定"还是"被否决" */
+const POSITIVE_WORDS = ['定了','就它','就这个','就这么','决定','敲定','安排上','go','冲','必须','好啊','可以哦','行吧','没问题','就这么办','冲鸭','走着','一言为定','我投','赞成','就选','那就'];
+const NEGATIVE_WORDS = ['不去','算了','取消','太远','太贵','放弃','别去','不去了','改天','下次吧','pass','排除','太麻烦','预算不够','还是算了','否掉','不理想','太折腾'];
+/* 去/玩意图动词：提升上下文权重 */
+const INTENT_WORDS = ['去','到','玩','游','逛','住','订','定','行程','旅游','旅行','打卡','安排','玩几天','待'];
+
+/* 中文数字转阿拉伯数字 */
+const CN_NUM = {'零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10};
+
+/* 偏好规则：关键词 -> 偏好标签 */
+const PREF_RULES = {
+  '美食':['吃','美食','小吃','火锅','好吃','探店','夜市','餐厅','串串','烧烤','早茶','奶茶','咖啡','甜品','苍蝇馆子'],
+  '拍照打卡':['拍照','打卡','出片','网红','写真','摄影','自拍','机位','滤镜','好看'],
+  '自然风光':['风景','自然','徒步','爬山','看海','海边','湖边','山水','露营','日出','日落','瀑布','森林','草原','雪山','景区'],
+  '人文古迹':['古镇','博物馆','古迹','寺庙','历史','遗址','展览','古城','书院','石窟','园林'],
+  '亲子同行':['孩子','宝宝','小孩','亲子','遛娃','带娃','小朋友','儿子','女儿'],
+  '休闲放松':['放松','休闲','躺平','度假','慢节奏','spa','温泉','发呆','养老','舒服'],
+  '购物':['购物','买买买','商场','免税','逛街','奢侈品','伴手礼'],
+  '夜生活':['夜景','酒吧','夜市','灯光秀','livehouse','蹦迪','夜游','不夜城']
+};
+
+/* 同行人规则 */
+const COMPANION_RULES = ['老婆','老公','女朋友','男朋友','对象','女朋友','朋友','同学','同事','孩子','宝宝','爸妈','父母','家人','一家人','闺蜜','兄弟','自己一个人','情侣','室友','家人一起'];
+
+/* 节假日 / 时间窗口关键词 */
+const TIME_PATTERNS = [
+  {re:/周[末六日]/g,name:'周末'},
+  {re:/下周/g,name:'下周'},
+  {re:/这周|本周/g,name:'本周'},
+  {re:/国庆|十一/g,name:'国庆假期'},
+  {re:/五一|劳动节/g,name:'五一假期'},
+  {re:/春节|过年/g,name:'春节'},
+  {re:/元旦/g,name:'元旦'},
+  {re:/清明/g,name:'清明假期'},
+  {re:/中秋/g,name:'中秋假期'},
+  {re:/端午/g,name:'端午假期'},
+  {re:/暑假|暑期/g,name:'暑假'},
+  {re:/寒假/g,name:'寒假'},
+  {re:/年假/g,name:'年假期间'},
+  {re:/\d{1,2}月(上旬|中旬|下旬|底|初)/g,name:''},
+  {re:/\d{1,2}月\d{1,2}[号日]?/g,name:''},
+  {re:/\d{1,2}\.\d{1,2}/g,name:''}
+];
+
+/* -------------------- ② 文本解析 -------------------- */
+
+/* 把原始聊天记录清洗成句子数组。
+ * 兼容三类格式：① 微信导出「昵称 12:30: 内容」 ② 「昵称：内容」 ③ 纯文本按行/句。
+ * 同时记录每句在全文中的位置比例，供"靠后更可能是最终决定"打分使用。 */
+function splitToSentences(raw){
+  /* 兼容两类聊天导出格式：
+   *  A) 昵称 时间: 正文  —— 昵称时间与正文同一行
+   *  B) 昵称 时间\n正文   —— 微信/QQ 常见：元数据独占一行，正文在下一行（旧版会把时间戳当成正文，丢掉真正内容）
+   * 还兼容日期前缀：昵称 2024-05-01 12:30、昵称 5月1日 12:30 等。 */
+  const lines = raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const sentences = [];
+  // 判断某行是否为「昵称 + 时间」的元数据行（整行只有昵称和时间，没有正文）
+  const isMetaLine = s=>{
+    if(/^\S{1,20}\s+\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}\s*日?\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s)) return true;
+    if(/^\S{1,20}\s+\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s)) return true;
+    if(/^\S{1,20}\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s)) return true;
+    if(/^\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s)) return true; // 纯时间行
+    return false;
+  };
+  for(let i=0;i<lines.length;i++){
+    let line = lines[i];
+    // 元数据行：把紧随其后的正文行并进来作为本条消息
+    if(isMetaLine(line)){
+      if(i+1<lines.length && !isMetaLine(lines[i+1])) line = lines[++i];
+      else continue; // 时间后面没正文，跳过
+    }
+    // 剥掉行内前缀（兼容同一行写法）
+    let body = line
+      .replace(/^[^:：\d]{1,20}\s+\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}\s*日?\s+\d{1,2}:\d{2}(:\d{2})?\s*[:：]?\s*/,'')
+      .replace(/^[^:：\d]{1,20}\s+\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(:\d{2})?\s*[:：]?\s*/,'')
+      .replace(/^[^:：\d]{1,20}\s+\d{1,2}:\d{2}(:\d{2})?\s*[:：]?\s*/,'')
+      .replace(/^\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?\s*[:：]?\s*/,'')
+      .replace(/^[^:：]{1,15}\s*[:：]\s*/,'')  // 昵称：
+      .trim();
+    if(!body) body = line;
+    // 一句话里可能有多个分句，用中文标点再切
+    body.split(/(?<=[。！？!?；;])/).map(s=>s.trim()).filter(s=>s.length>0).forEach(s=>{
+      sentences.push(s);
+    });
+  }
+  return sentences;
+}
+
+/* 抽取聊天里提到的"所有地点、景点、事件"。
+ * 与打分引擎独立：即使某个地点被否决、或没被选为目的地，也会保留下来。
+ * 返回数组，每项含 {name,kind,raw,stance,quote,count,lng,lat} */
+function extractMentions(raw, sentences){
+  const found={}; // key -> 记录
+  function put(key,name,kind,raw,sentence){
+    if(!found[key]) found[key]={name:name,kind:kind,raw:raw,count:0,pos:0,neg:0,quotes:[],lng:null,lat:null};
+    const o=found[key];
+    o.count+=1;
+    // 原话只留前若干条，避免过长
+    if(o.quotes.length<4 && !o.quotes.includes(sentence)) o.quotes.push(sentence);
+    // 倾向判定：肯定词就近计入；否定词只有在距离该地点较近时才算它的（否则否定的是别的地点）
+    POSITIVE_WORDS.forEach(k=>{if(sentence.includes(k))o.pos++;});
+    const ni=sentence.indexOf(raw)>=0?sentence.indexOf(raw):sentence.indexOf(name);
+    NEGATIVE_WORDS.forEach(k=>{
+      const ki=sentence.indexOf(k);
+      if(ki>=0 && (ni<0 || Math.abs(ki-ni)<=8)) o.neg++;
+    });
+    // 最终决定强信号
+    const finalWords=['定了','就这么','就选','就它','那就','决定','敲定','行，','最终'];
+    if(finalWords.some(k=>sentence.includes(k))) o.pos+=2;
+  }
+  sentences.forEach(s=>{
+    // 1) 城市（含别名）
+    Object.keys(CITY_DB).forEach(city=>{
+      const aliases=CITY_DB[city].alias||[city];
+      aliases.forEach(a=>{ if(s.includes(a)) put('city:'+city,city,'city',a,s); });
+    });
+    // 2) 景点：优先精确景点库，再匹配内置城市景点池
+    Object.keys(SPOT_TO_CITY).forEach(spot=>{
+      if(s.includes(spot)) put('spot:'+spot,spot,'spot',spot,s);
+    });
+    Object.keys(CITY_DB).forEach(city=>{
+      (CITY_DB[city].spots||[]).forEach(spot=>{
+        if(s.includes(spot) && !found['spot:'+spot]) put('spot:'+spot,spot,'spot',spot,s);
+      });
+    });
+    // 3) 事件/活动：吃、看、玩、逛等动词短语 + 偏好关键词
+    EVENT_KEYWORDS.forEach(ev=>{
+      if(s.includes(ev)) put('event:'+ev,ev,'event',ev,s);
+    });
+    // 4) 通用地名模式：抓内置库之外、聊天里随口提到的地点。
+    //    形如「XX山/XX湖/XX古镇/XX古城/XX寺/XX岛/XX公园/XX湾/XX瀑布/XX沙漠/XX草原」。
+    //    只接收长度 2~8 的专名，避免把整句话吞进来；去重靠 key，优先保留更短更准的专名。
+    // 先按连接词/标点切分成片段，避免把「牛背山和武功山」整句当成一个地名
+    const segments=s.split(/[和跟及与、，,。！？!?；;还要不或者然后听说我们你们他们看到想去大概也可以吧行]/).filter(x=>x.trim());
+    // 后缀锚定 regex：从片段尾部抓「2~5字专名 + 地名后缀」，不在中段吞并连接词
+    const suffix='山|湖|古镇|古城|古村|寺|岛|湾|公园|景区|瀑布|沙漠|草原|峡谷|雪山|海滩|温泉|乐园|博物馆';
+    const genericRe=new RegExp('([\\u4e00-\\u9fa5A-Za-z0-9]{2,5})('+suffix+')$');
+    segments.forEach(seg=>{
+      const gm=genericRe.exec(seg.trim());
+      if(!gm) return;
+      const full=gm[1]+gm[2];
+      // 若已被精确景点库/城市别名覆盖，跳过，避免重复条目
+      if(found['spot:'+full]||found['city:'+full]) return;
+      if(Object.keys(SPOT_TO_CITY).some(k=>full===k)) return;
+      if(Object.keys(CITY_DB).some(c=>full===c||(CITY_DB[c].alias||[]).some(a=>a===full))) return;
+      // 排除明显的动词短语误命中（爬山、看海这类已由事件库处理）
+      if(/^(爬|看|去|到|逛|游|玩|在|有|是|去爬|去看|去逛|去游|看好|听说|要不)$/.test(gm[1])) return;
+      put('spot:'+full,full,'spot',full,s);
+    });
+  });
+  // 生成坐标与倾向
+  return Object.values(found).map(o=>{
+    let coord;
+    if(o.kind==='city') coord=CITY_COORD[o.name]||null;
+    else if(o.kind==='spot'){
+      // 先从原话里出现的城市定位（通用地名靠这里归位），再退回静态库
+      const cityByQuote=Object.keys(CITY_DB).find(c=>(CITY_DB[c].alias||[c]).some(a=>o.quotes.some(q=>q.includes(a))));
+      const city=SPOT_TO_CITY[o.name]||Object.keys(CITY_DB).find(c=>(CITY_DB[c].spots||[]).includes(o.name))||cityByQuote;
+      coord=SPOT_COORD[o.name]||(city?getSpotCoord(o.name,city):null);
+    }else{
+      // 事件依附到其原话里提到的城市，否则留空
+      const city=Object.keys(CITY_DB).find(c=>(CITY_DB[c].alias||[c]).some(a=>o.quotes.some(q=>q.includes(a))));
+      coord=city?getSpotCoord(o.name,city):null;
+    }
+    let stance='neutral';
+    if(o.neg>o.pos) stance='neg';
+    else if(o.pos>o.neg) stance='pos';
+    return {
+      name:o.name,kind:o.kind,stance:stance,count:o.count,
+      quote:(o.quotes.find(q=>POSITIVE_WORDS.some(k=>q.includes(k)))||o.quotes.find(q=>NEGATIVE_WORDS.some(k=>q.includes(k)))||o.quotes[0]||''),
+      lng:coord?coord[0]:null,lat:coord?coord[1]:null
+    };
+  }).filter((m,i,arr)=>{
+    // 去重：同一类别里，若两名称互为包含关系（大熊猫基地/熊猫基地、火锅/吃火锅），
+    // 只保留出现次数多、名称更完整的那个，避免"一样的做两回"。
+    if(m.kind==='city') return true;
+    const dup=arr.findIndex(o=>o!==m && o.kind===m.kind &&
+      (o.name.includes(m.name)||m.name.includes(o.name)) &&
+      (o.count>m.count || (o.count===m.count && o.name.length>m.name.length)));
+    return dup<0;
+  }).sort((a,b)=>{
+    const order={city:0,spot:1,event:2};
+    return order[a.kind]-order[b.kind] || b.count-a.count;
+  });
+}
+
+/* 活动/事件关键词库：用于从聊天记录里抽取"要做的事" */
+const EVENT_KEYWORDS = [
+  '吃火锅','火锅','串串','烧烤','日料','自助餐','早茶','下午茶','咖啡','奶茶','甜品','小吃','夜市','大排档',
+  '看日出','看日落','看夜景','看海','看星星','看雪','赏花','看樱花','看熊猫','看大熊猫','看展','看灯光秀','看演出',
+  '拍照','打卡','摄影','自拍','写真','出片','爬山','徒步','登山','露营','野餐','骑行','自驾','潜水','浮潜','冲浪','滑雪',
+  '泡温泉','游泳','划船','坐船','游船','钓鱼','采茶','摘水果','抓螃蟹','赶海',
+  '逛古镇','逛公园','逛博物馆','逛商场','逛街','购物','买伴手礼','免税','血拼',
+  '游乐园','主题公园','迪士尼','环球影城','水上乐园','动物园','植物园','海洋馆',
+  '蹦迪','酒吧','livehouse','夜游','祈福','烧香','拜佛','看寺庙','喝茶','品茶','泡吧','K歌','密室','剧本杀',
+  '看海','追海','日出','日落','星空','银河','萤火虫','花海','薰衣草','油菜花','看花','赏樱','银杏',
+  '坐缆车','坐热气球','坐摩天轮','坐小火车','骑大象','骑骆驼','划皮划艇','桨板','帆船','冲浪','跳伞','蹦极',
+  '逛夜市','逛早市','逛菜市场','做陶艺','学做菜','采茶','酿酒','摘草莓','摘樱桃','喂鹿','喂海鸥','喂锦鲤',
+  '看演唱会','看话剧','听相声','看电影','密室逃脱','围炉煮茶','剧本杀','桌游','露营烧烤','篝火晚会',
+  '做手工','手工','DIY','做陶','陶艺','画画','写生','书法','编手链','做香囊','做银饰','插花','烘焙','做蛋糕'
+];
+
+/* ========== 活动 → 具体地点（POI）映射 ==========
+ * 用户说了活动（如"看电影""做陶艺"），不能只把活动名塞进行程，
+ * 而要落到"离上一站最近的那个具体地点"（最近的电影院 / 陶艺馆）。
+ * group 同时用于去重：同类活动（火锅/串串、陶艺/做手工）只安排一次。 */
+const ACTIVITY_CATEGORIES = [
+  {group:'movie',    match:/电影|影院|看片|影城/, poi:'电影院',   brands:['万达影城','CGV影城','博纳国际影城','大地影院'], dur:120},
+  {group:'craft',    match:/陶艺|做陶|手工|DIY|编手链|做香囊|做银饰|插花|画画|写生|书法|烘焙|做蛋糕/, poi:'手作体验馆', brands:['陶艺工坊','手作体验馆','手作教室'], dur:120},
+  {group:'hotpot',   match:/火锅|串串|冒菜|涮肉|麻辣烫/, poi:'火锅店',   brands:['火锅店','串串香','涮肉馆'], dur:90},
+  {group:'bbq',      match:/烧烤|烤串|烤肉|烤鱼/, poi:'烧烤店',   brands:['烧烤大排档','烤肉店'], dur:90},
+  {group:'coffee',   match:/咖啡|奶茶|下午茶|喝茶|品茶|围炉煮茶/, poi:'茶馆/咖啡馆', brands:['咖啡馆','茶馆','茶室'], dur:60},
+  {group:'photo',    match:/拍照|打卡|摄影|写真|出片|自拍/, poi:'拍照点',   brands:['观景拍照点','摄影打卡点'], dur:60},
+  {group:'show',     match:/演唱会|话剧|相声|演出|灯光秀|音乐会/, poi:'演出场馆', brands:['大剧院','音乐厅','Livehouse'], dur:150},
+  {group:'game',     match:/密室|剧本杀|桌游|K歌|蹦迪|酒吧|泡吧/, poi:'娱乐场所', brands:['密室逃脱','剧本杀馆','KTV'], dur:120},
+  {group:'museum',   match:/看展|展览|博物馆|美术馆|博物院/, poi:'博物馆',   brands:['博物馆','美术馆'], dur:120},
+  {group:'sunrise',  match:/日出/, poi:'观日出点', brands:['观景台','观日出点'], dur:60},
+  {group:'night',    match:/夜景|夜游|看星星|星空|银河|萤火虫/, poi:'观景台',   brands:['观景台','观景平台'], dur:90},
+  {group:'hike',     match:/爬山|徒步|登山| climbing/, poi:'登山入口', brands:['登山步道入口','景区入口'], dur:180},
+  {group:'shopping', match:/购物|逛街|买伴手礼|免税|血拼|逛商场/, poi:'商圈',     brands:['商圈','购物中心'], dur:90},
+  {group:'spa',      match:/温泉|按摩|足浴|泡汤/, poi:'温泉馆',   brands:['温泉馆','汤泉'], dur:150},
+  {group:'park',     match:/游乐园|迪士尼|环球影城|水上乐园|主题公园/, poi:'游乐园', brands:['游乐园','主题乐园'], dur:360},
+  {group:'animal',   match:/动物园|海洋馆|植物园|喂鹿|喂海鸥|喂锦鲤/, poi:'动物园', brands:['动物园','海洋馆'], dur:150},
+  {group:'beach',    match:/看海|赶海|冲浪|潜水|浮潜|游泳|海滩|坐船|游船|划船/, poi:'海滨/码头', brands:['海滨浴场','游船码头'], dur:150},
+  {group:'food',     match:/吃|美食|探店|小吃|夜市|早茶|日料|自助餐|甜品|大排档|咖啡/, poi:'美食街区', brands:['美食街','小吃街'], dur:75},
+  {group:'sight',    match:/赏花|看花|看樱花|银杏|油菜花|薰衣草|花海|看熊猫|看日落|看雪/, poi:'景点', brands:['景点'], dur:120}
+];
+/* 取活动所属类别（用于去重 + 决定要找什么具体地点） */
+function activityCategory(name){
+  return ACTIVITY_CATEGORIES.find(c=>c.match.test(name||'')) ||
+    {group:'custom:'+name, poi:'体验点', brands:[name+'体验点'], dur:90};
+}
+/* 在目的地城市里收集所有"有精确坐标"的锚点景点，用于给活动找最近的具体地点 */
+function cityAnchors(dest){
+  const spots=(CITY_DB[dest]&&CITY_DB[dest].spots)||[];
+  const out=[];
+  spots.forEach(s=>{
+    let c=SPOT_COORD[s];
+    if(!c){const hit=Object.keys(SPOT_COORD).find(k=>s.includes(k)||k.includes(s));c=hit&&SPOT_COORD[hit];}
+    if(c) out.push({name:s,coord:c});
+  });
+  return out;
+}
+/* 把一个"活动提及"解析成"离 prevCoord 最近的具体地点"活动项。
+ * 例如"看电影"→"万达影城（春熙路附近）"，坐标用春熙路真实坐标并标记约略。
+ * usedAnchors：已经被别的活动占用过的锚点名，避免两个不同活动落在同一个地点。 */
+function resolveActivityPOI(activityName,dest,prevCoord,usedAnchors){
+  const cat=activityCategory(activityName);
+  const anchors=cityAnchors(dest);
+  const from=prevCoord||CITY_COORD[dest];
+  usedAnchors=usedAnchors||[];
+  /* 把所有锚点按离上一站的距离升序排列，取第一个"还没被别的活动占用"的。
+   * 只退一步（第二近）会出错：若最近与第二近都被占用，两个活动会重合。
+   * 全部都被占用时（活动数量多于锚点）才退回最近的一个，至少保证距离最优。 */
+  const sorted=anchors.map(a=>({a,d:geoDistanceKm(from,a.coord)}))
+    .sort((x,y)=>x.d-y.d).map(x=>x.a);
+  let chosen=sorted.find(a=>!usedAnchors.includes(a.name)) || sorted[0] || null;
+  const brand=(cat.brands&&cat.brands.length)?cat.brands[0]:cat.poi;
+  const anchor=chosen?chosen.name:dest;
+  const coord=chosen?chosen.coord:(CITY_COORD[dest]||null);
+  if(chosen) usedAnchors.push(chosen.name);
+  return {
+    name: chosen ? brand+'（'+anchor+'附近）' : dest+brand,
+    type: cat.group==='food'||cat.group==='hotpot'||cat.group==='bbq'||cat.group==='coffee' ? '美食' : '体验',
+    durMin: cat.dur,
+    desc: '聊天提到「'+activityName+'」，已安排在离上一站最近的'+cat.poi+'（'+anchor+'附近）；具体门店请以实时地图为准',
+    _coord: coord||undefined, _approx:true, _group:cat.group, _activity:activityName
+  };
+}
+
+/* 把中文数字串转成数字，例如"两"->2、"十五"->15 */
+function cnToNumber(str){
+  if(/^\d+$/.test(str)) return parseInt(str,10);
+  if(CN_NUM[str]!==undefined) return CN_NUM[str];
+  // 处理"十二"、"二十三"这类
+  if(str.length===2 && CN_NUM[str[0]]!==undefined && CN_NUM[str[1]]!==undefined){
+    const a=CN_NUM[str[0]],b=CN_NUM[str[1]];
+    if(a===1 || a===2) return a*10+b;
+  }
+  return NaN;
+}
+
+/* -------------------- ③ 本地分析引擎 -------------------- */
+
+/* 主分析函数：输入原始文本，输出结构化结果对象 */
+function analyzeLocally(raw, candidates){
+  candidates = (candidates && candidates.length) ? candidates : [];
+  const sentences = splitToSentences(raw);
+  const full = sentences.join('。');
+  const result = {
+    destination:'', alternatives:[], days:0, daysNote:'', timeWindow:'',
+    companions:[], preferences:[], budget:'', evidence:[], confidence:0,
+    itinerary:[], mode:'本地分析', raw:raw, candidates:candidates,
+    mentions: extractMentions(raw,sentences)
+  };
+
+  /* --- 3.1 目的地候选打分 ---
+   * 对每个城市名/景点名统计出现次数，并结合上下文的肯定/否定词、
+   * 是否在文本后半段、是否有意图动词，计算综合得分。 */
+  const scores = {}; // key -> {name,score,count,pos,neg,hits:[]}
+
+  // 若用户指定了候选地点：先给每个候选基础分，并把决策范围限定在这些地点内
+  if(candidates.length){
+    candidates.forEach(c=>{
+      if(!scores[c]) scores[c]={name:c,score:0,count:0,pos:0,neg:0,hits:[]};
+      scores[c].score += 1.2; // 用户显式指定，作为先验权重
+    });
+  }
+
+  function addScore(name, sentence, weightBase, ratio){
+    if(!scores[name]) scores[name]={name,score:0,count:0,pos:0,neg:0,hits:[]};
+    const o=scores[name];
+    o.count+=1;
+    let w=weightBase;
+    // 统计肯定/否定词。若句子里同时出现多个地名，否定词通常指向紧邻的另一个地名，
+    // 这里做就近归属：只有当否定词与该地名距离较近时才计入该地名的负分。
+    let p=0,n=0;
+    POSITIVE_WORDS.forEach(k=>{if(sentence.includes(k))p++;});
+    NEGATIVE_WORDS.forEach(k=>{
+      const ki=sentence.indexOf(k);
+      if(ki<0) return;
+      // 找出该地名在句中的位置
+      const aliases=CITY_DB[name]?CITY_DB[name].alias||[name]:[name];
+      let ni=-1;aliases.forEach(a=>{const t=sentence.indexOf(a);if(t>=0)ni=t;});
+      if(ni<0) ni=sentence.indexOf(name);
+      // 距离超过 8 字，视为否定的是别的地点
+      if(ni<0 || Math.abs(ki-ni)<=8) n++;
+    });
+    o.pos+=p; o.neg+=n;
+    w += p*2.6 - n*3.2;
+    // 出现"去/玩/定"等意图动词，加权
+    let hasIntent=false;
+    INTENT_WORDS.forEach(k=>{if(sentence.includes(k))hasIntent=true;});
+    if(hasIntent) w+=1.0;
+    // 最终决定强信号：句子同时含该地名 + "定了/那就/就这么/行/就X吧"等，大幅加权
+    const finalWords=['定了','就这么','就选','就它','那就','就这么定','决定','敲定','行，','好的','就这么办','最终'];
+    if(finalWords.some(k=>sentence.includes(k))) w+=3.5;
+    // 位置越靠后，越可能是最终敲定的方案
+    if(ratio>0.7) w+=1.3;
+    else if(ratio>0.45) w+=0.5;
+    o.score+=w;
+    o.hits.push(sentence);
+  }
+
+  sentences.forEach((s,idx)=>{
+    const ratio = sentences.length<=1?1:idx/(sentences.length-1);
+    // 候选限定：指定了地点时，只在这些地点里做决定，忽略聊天里提到的其他地名
+    const inCandidates = name => !candidates.length || candidates.includes(name);
+    // 匹配城市（含别名），城市权重更高
+    Object.keys(CITY_DB).forEach(city=>{
+      if(!inCandidates(city)) return;
+      const aliases=CITY_DB[city].alias||[city];
+      let hit=false;
+      aliases.forEach(a=>{if(s.includes(a))hit=true;});
+      if(hit) addScore(city,s,1.6,ratio);
+    });
+    // 匹配景点 -> 映射到城市，权重略低
+    Object.keys(SPOT_TO_CITY).forEach(spot=>{
+      const mapped=SPOT_TO_CITY[spot];
+      if(!inCandidates(mapped)) return;
+      if(s.includes(spot)) addScore(mapped,s,1.0,ratio);
+    });
+  });
+
+  // 排序，得分>0 的作为候选
+  const ranked = Object.values(scores)
+    .filter(o=>o.score>0)
+    .sort((a,b)=>b.score-a.score);
+  if(candidates.length){
+    result.evidence.unshift({type:'info',text:'结合你指定的候选地点：'+candidates.join('、')});
+  }
+  if(ranked.length){
+    result.destination = ranked[0].name;
+    result.alternatives = ranked.slice(1,4).map(o=>({name:o.name,score:+o.score.toFixed(1)}));
+    // 证据：取得分最高目的地的肯定句 + 否定句（被否决的备选）
+    ranked[0].hits.slice(-4).reverse().forEach(h=>{
+      let type='info';
+      if(POSITIVE_WORDS.some(k=>h.includes(k))) type='pos';
+      else if(NEGATIVE_WORDS.some(k=>h.includes(k))) type='neg';
+      result.evidence.push({type,text:h});
+    });
+    ranked.slice(1,3).forEach(o=>{
+      const negHit=o.hits.find(h=>NEGATIVE_WORDS.some(k=>h.includes(k)));
+      if(negHit) result.evidence.push({type:'neg',text:negHit});
+    });
+  }
+  // 置信度：基于第一名得分与总得分的占比
+  if(ranked.length){
+    const total=ranked.reduce((s,o)=>s+Math.max(o.score,0),0);
+    result.confidence = Math.min(.97, .45 + .5*(ranked[0].score/total));
+  }
+
+  /* --- 3.2 游玩天数提取 ---
+   * 优先识别"X天Y晚"精确表达；否则统计所有"X天"，取众数；
+   * "周末"=2天，"一周"=7天；都没有则默认3天并标注。 */
+  const dayHits=[];
+  // 精确表达：3天2晚 / 三天两晚
+  const precise=[...full.matchAll(/(\d+|[一二两三四五六七八九十]+)\s*天\s*(\d+|[一二两三四五六七八九十]+)?\s*晚?/g)];
+  precise.forEach(m=>{
+    const d=cnToNumber(m[1]);
+    if(!isNaN(d)&&d<=30) dayHits.push({days:d,src:m[0]});
+  });
+  // 单独的"X天"
+  [...full.matchAll(/(\d+|[一二两三四五六七八九十]+)\s*天/g)].forEach(m=>{
+    const d=cnToNumber(m[1]);
+    if(!isNaN(d)&&d<=30) dayHits.push({days:d,src:m[0]});
+  });
+  if(/一周|7天/.test(full)) dayHits.push({days:7,src:'一周'});
+  if(/周末/.test(full)) dayHits.push({days:2,src:'周末'});
+  if(dayHits.length){
+    // 取出现次数最多的天数；若"X天Y晚"存在，它优先级最高
+    const cnt={};
+    dayHits.forEach(h=>cnt[h.days]=(cnt[h.days]||0)+1);
+    const best=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0];
+    result.days=parseInt(best,10);
+    result.daysNote=dayHits.find(h=>h.days===result.days)?.src||'';
+    result.evidence.push({type:'time',text:'天数线索：'+dayHits.map(h=>h.src).slice(0,4).join('、')});
+  }else{
+    result.days=3;
+    result.daysNote='未明确，默认建议';
+    result.evidence.push({type:'info',text:'聊天里没明确说玩几天，先按 3 天规划，可随时调整。'});
+  }
+
+  /* --- 3.3 时间窗口 --- */
+  TIME_PATTERNS.forEach(p=>{
+    const m=full.match(p.re);
+    if(m){
+      const val = p.name || m[0];
+      if(!result.timeWindow || result.timeWindow.length<val.length) result.timeWindow=val;
+    }
+  });
+
+  /* --- 3.4 偏好识别 --- */
+  Object.keys(PREF_RULES).forEach(tag=>{
+    const hit=PREF_RULES[tag].some(k=>full.includes(k));
+    if(hit) result.preferences.push(tag);
+  });
+  if(!result.preferences.length) result.preferences=['休闲放松'];
+
+  /* --- 3.5 同行人 --- */
+  COMPANION_RULES.forEach(k=>{
+    if(full.includes(k) && !result.companions.includes(k)) result.companions.push(k);
+  });
+
+  /* --- 3.6 预算 --- */
+  const budgetM = full.match(/(?:预算|人均|花费|不超过|控制在)[^0-9]{0,6}(\d+(?:\.\d+)?)\s*(?:块|元|rmb|RMB|¥)?/);
+  if(budgetM) result.budget = (budgetM[0].includes('人均')?'人均':'总预算') + ' ' + budgetM[1] + ' 元左右';
+
+  /* --- 3.7 生成分天行程 --- */
+  result.itinerary = generateItinerary(result);
+  return result;
+}
+
+/* -------------------- ④ 行程生成（带时间段与通行时间） -------------------- */
+
+/* ---- 地理顺序优化：用经纬度算距离，按最近邻排路线，避免走回头路 ---- */
+/* 两点球面距离（公里），Haversine 公式 */
+function geoDistanceKm(a,b){
+  if(!a||!b) return 0;
+  const R=6371,rad=x=>x*Math.PI/180;
+  const dLat=rad(b[1]-a[1]),dLon=rad(b[0]-a[0]);
+  const la1=rad(a[1]),la2=rad(b[1]);
+  const h=Math.sin(dLat/2)**2+Math.cos(la1)*Math.cos(la2)*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(h)));
+}
+/* 取一个活动的经纬度：优先精确景点库，否则按城市中心+名称偏移 */
+function itemCoord(item,dest){
+  if(item._coord) return item._coord;
+  const name=item.name||'';
+  if(SPOT_COORD[name]) return SPOT_COORD[name];
+  const hit=Object.keys(SPOT_COORD).find(k=>name.includes(k)||k.includes(name));
+  if(hit) return SPOT_COORD[hit];
+  return getSpotCoord(name,dest||window.__lastResult?.destination);
+}
+/* 最近邻排序：从离城市中心最近的点出发，每次挑离当前点最近的未访问点。
+ * 这样每天的路线是一条顺路走的链，不会东一下西一下折返。 */
+function nearestNeighborOrder(items,dest){
+  if(!items||items.length<2) return items||[];
+  const withC=items.map(it=>({it,c:itemCoord(it,dest)}));
+  const center=CITY_COORD[dest]||[104.07,30.67];
+  // 起点：离城市中心最近的活动
+  let curIdx=0,best=Infinity;
+  withC.forEach((x,i)=>{const d=geoDistanceKm(center,x.c);if(d<best){best=d;curIdx=i;}});
+  const rest=withC.slice();
+  const first=rest.splice(curIdx,1)[0];
+  const ordered=[first.it];
+  let cur=first;
+  while(rest.length){
+    let ni=0,nd=Infinity;
+    rest.forEach((x,i)=>{const d=geoDistanceKm(cur.c,x.c);if(d<nd){nd=d;ni=i;}});
+    cur=rest.splice(ni,1)[0];
+    ordered.push(cur.it);
+  }
+  return ordered;
+}
+/* 按实际距离估算通行方式与耗时：近则步行、中距离地铁/公交、远则打车 */
+function travelByDistance(distKm){
+  if(distKm<0.8) return {mode:'步行',minutes:Math.max(5,Math.round(distKm*12))};
+  if(distKm<6) return {mode:'地铁/公交',minutes:Math.max(12,Math.round(distKm*4+8))};
+  return {mode:'打车',minutes:Math.max(18,Math.round(distKm*2.4+10))};
+}
+
+/* 按景点名称推断建议停留时长（分钟） */
+/* ========== 住宿推荐与花费估算 ==========
+ * 住宿按城市消费档给出区域 + 每晚价格区间；活动/景点按类型给人均花费；
+ * 通行按方式给交通费；餐饮按餐次估算。所有金额为人民币，供预算规划参考。 */
+const STAY_DB={
+  '成都':{areas:['春熙路/太古里','宽窄巷子周边','天府广场'],econ:180,comf:320,lux:650},
+  '重庆':{areas:['解放碑','观音桥','洪崖洞周边'],econ:180,comf:300,lux:600},
+  '杭州':{areas:['西湖东线','武林广场','湖滨商圈'],econ:220,comf:400,lux:800},
+  '西安':{areas:['钟楼/南门','大雁塔周边','回民街附近'],econ:180,comf:300,lux:600},
+  '北京':{areas:['王府井/东单','三里屯','前门'],econ:280,comf:520,lux:1000},
+  '上海':{areas:['人民广场','南京东路','静安寺'],econ:300,comf:550,lux:1100},
+  '厦门':{areas:['中山路','曾厝垵','鼓浪屿'],econ:200,comf:350,lux:700},
+  '三亚':{areas:['大东海','亚龙湾','海棠湾'],econ:280,comf:600,lux:1500},
+  '丽江':{areas:['丽江古城','束河古镇','古城北门'],econ:180,comf:320,lux:700},
+  '大理':{areas:['大理古城','洱海西岸','双廊'],econ:180,comf:340,lux:750},
+  '桂林':{areas:['中心广场','两江四湖','阳朔西街'],econ:160,comf:280,lux:550},
+  '张家界':{areas:['武陵源标志门','天门山索道站','市区'],econ:160,comf:280,lux:550},
+  '青岛':{areas:['五四广场','栈桥/中山路','台东'],econ:200,comf:360,lux:750},
+  '南京':{areas:['新街口','夫子庙','鼓楼'],econ:220,comf:380,lux:750},
+  '苏州':{areas:['观前街','平江路','金鸡湖'],econ:200,comf:360,lux:720},
+  '长沙':{areas:['五一广场','IFS国金中心','湘江中路'],econ:180,comf:320,lux:650},
+  '武汉':{areas:['江汉路','楚河汉街','黄鹤楼周边'],econ:180,comf:320,lux:650},
+  '昆明':{areas:['南屏街','翠湖','滇池片区'],econ:170,comf:300,lux:600},
+  '哈尔滨':{areas:['中央大街','索菲亚教堂周边','防洪纪念塔'],econ:180,comf:320,lux:650},
+  '拉萨':{areas:['八廓街','布达拉宫周边','北京东路'],econ:180,comf:340,lux:700},
+  '广州':{areas:['北京路','珠江新城','沙面'],econ:220,comf:400,lux:850},
+  '深圳':{areas:['福田中心区','南山/科技园','罗湖'],econ:250,comf:480,lux:1000},
+  '香港':{areas:['尖沙咀','铜锣湾','中环'],econ:450,comf:850,lux:1800},
+  '九寨沟':{areas:['漳扎镇','沟口','川主寺'],econ:180,comf:340,lux:700},
+  '泰山':{areas:['泰山脚下','岱庙周边','天街(山上)'],econ:160,comf:300,lux:600},
+  '黄山':{areas:['屯溪老街','汤口镇','山顶酒店'],econ:180,comf:360,lux:900},
+  '洛阳':{areas:['老城/丽景门','王城广场','龙门石窟周边'],econ:160,comf:280,lux:550},
+  '泉州':{areas:['西街/开元寺','钟楼','东海新区'],econ:160,comf:280,lux:550},
+  '潮汕':{areas:['潮州古城','汕头小公园','牌坊街'],econ:160,comf:280,lux:550}
+};
+/* 住宿默认档（无城市库时）：按国内普通城市估值 */
+function stayInfo(dest){
+  return STAY_DB[dest]||{areas:[dest+'市中心','火车站/商圈附近'],econ:160,comf:280,lux:550};
+}
+/* 单个活动/景点的人均花费（元） */
+function itemCost(item){
+  const n=item.name||'',t=item.type||'';
+  if(/迪士尼|环球|影城|乐园|欢乐谷/.test(n)) return 350;
+  if(/博物馆|美术馆|纪念馆|博物院/.test(n)) return 0;   // 多数公立博物馆免费
+  if(/大熊猫|动物园|海洋馆|植物园/.test(n)) return 80;
+  if(/雪山|玉龙|西岭|黄山|泰山|华山|天门山|索道|缆车/.test(n)) return 220;
+  if(/故宫|兵马俑|布达拉宫|龙门石窟|都江堰|武侯祠|颐和园|天坛|圆明园/.test(n)) return 90;
+  if(/古镇|古街|老街|巷|广场|公园|太古里|外滩|西湖|洱海|江|湖|海|湾|滩|夜景/.test(n)) return 0;
+  if(/寺|庙|祠|塔|书院|园林|故居/.test(n)) return 30;
+  if(/温泉|汤泉/.test(n)) return 180;
+  if(/电影|影城|影院/.test(n)) return 55;
+  if(/陶艺|手作|手工|DIY|烘焙|画画|书法|插花/.test(n)) return 120;
+  if(/火锅|串串|烧烤|烤肉|自助|日料|餐|美食|小吃|夜市/.test(n)) return 90;
+  if(/咖啡|奶茶|茶|下午茶/.test(n)) return 40;
+  if(/演唱会|话剧|相声|演出|音乐会/.test(n)) return 200;
+  if(/密室|剧本杀|桌游|KTV|蹦迪|酒吧/.test(n)) return 100;
+  if(/博物馆|美术馆/.test(t)) return 0;
+  if(t==='美食') return 90;
+  if(t==='体验') return 100;
+  if(t==='交通') return 30;
+  return 0;
+}
+/* 通行花费：按方式与时长估算 */
+function travelCost(travelNext){
+  if(!travelNext) return 0;
+  if(/步行/.test(travelNext)) return 0;
+  if(/打车/.test(travelNext)) return 35;
+  if(/地铁|公交/.test(travelNext)) return 6;
+  return 0;
+}
+/* 生成整趟行程的住宿与预算明细 */
+function buildBudget(r){
+  const dest=r.destination||'';
+  const stay=stayInfo(dest);
+  const nights=Math.max(0,(r.days||1)-1); // 住 N-1 晚
+  const stayTypes=[
+    {key:'econ',label:'经济型',price:stay.econ,desc:'干净整洁的连锁快捷，预算优先'},
+    {key:'comf',label:'舒适型',price:stay.comf,desc:'位置好、口碑稳，性价比之选（推荐）'},
+    {key:'lux', label:'高档型',price:stay.lux, desc:'品牌酒店，景观/服务更好'}
+  ];
+  stayTypes.forEach(t=>t.total=t.price*nights);
+  // 每天花费：景点/活动 + 餐饮（午晚）+ 通行
+  const days=(r.itinerary||[]).map(d=>{
+    let items=0,travel=0;
+    (d.schedule||[]).forEach(s=>{
+      if(s.type==='用餐') return;
+      if(s.type==='改天') return;
+      items+=itemCost({name:s.name,type:s.type});
+      travel+=travelCost(s.travelNext||'');
+    });
+    const meals=(d.schedule||[]).filter(s=>s.type==='用餐').length;
+    const mealCost=meals*60; // 午餐/晚餐每顿约 60
+    return {day:d.day,items,travel,meals:mealCost,total:items+travel+mealCost};
+  });
+  const daySum=days.reduce((s,d)=>s+d.total,0);
+  return {
+    stay,stayTypes,nights,
+    perPerson:{
+      items:days.reduce((s,d)=>s+d.items,0),
+      meals:days.reduce((s,d)=>s+d.meals,0),
+      travel:days.reduce((s,d)=>s+d.travel,0),
+      days:daySum
+    },
+    days,
+    totalByStay:stayTypes.map(t=>({label:t.label,labelTotal:t.labelTotal||t.label,
+      total:daySum+t.total,stayTotal:t.total,perNight:t.price}))
+  };
+}
+/* 格式化金额 */
+function money(n){return '¥'+Math.round(n||0).toLocaleString('zh-CN');}
+
+function estimateDuration(name){
+  if(/迪士尼|环球|乐园|欢乐谷|世界之窗|度假区|影城/.test(name)) return 360;
+  if(/博物馆|美术馆|展览|遗址|碑林|博物院|纪念馆/.test(name)) return 120;
+  if(/古镇|古街|老街|街区|巷|广场|市场|夜市|步行街|太古里|大街/.test(name)) return 90;
+  if(/山|峰|峡谷|草原|徒步|森林|雪山|岭|栈道/.test(name)) return 210;
+  if(/寺|庙|祠|塔|宫|书院|石窟|园林|故居|教堂/.test(name)) return 90;
+  if(/海|湾|滩|岛|湖|江|温泉|湿地|瀑布|公园/.test(name)) return 150;
+  if(/基地|动物园|植物园|村|花市/.test(name)) return 120;
+  if(/餐|美食|火锅|小吃|茶|探店/.test(name)) return 75;
+  return 100; // 默认约 1 小时 40 分
+}
+
+/* 生成两个景点之间的通行方式与耗时（分钟） */
+function estimateTravel(i){
+  const modes=[['步行',12],['地铁/公交',25],['打车',18]];
+  const pair=modes[i%3];
+  return {mode:pair[0],minutes:Math.max(8,pair[1]+((i*7)%9)-4)};
+}
+
+/* 分钟 -> "X 小时 Y 分" */
+function fmtDur(min){
+  min=Math.round(min||0);
+  if(min<60) return min+' 分钟';
+  const h=Math.floor(min/60),m=min%60;
+  return m?h+' 小时 '+m+' 分':h+' 小时';
+}
+
+/* 分钟 -> "HH:MM" 时刻 */
+function fmtClock(totalMin){
+  const h=Math.floor(totalMin/60)%24,m=totalMin%60;
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');
+}
+
+/* 给景点生成一句玩法说明，让攻略不只罗列名字 */
+function describeSpot(name,cityName,foods){
+  const food=foods&&foods.length?foods[0]:'当地小吃';
+  if(/古镇|古街|老街|巷|街区|村/.test(name)) return '在老街巷里慢逛，顺路尝尝'+food;
+  if(/博物馆|博物院|展览|遗址|碑林/.test(name)) return '看展了解'+cityName+'的历史文化，建议留足参观时间';
+  if(/山|峰|峡谷|雪山|岭|栈道/.test(name)) return '登高看风景，注意天气与体力，穿舒适鞋';
+  if(/寺|庙|宫|祠|塔|书院|石窟|园林/.test(name)) return '感受当地人文与建筑，注意参观礼仪';
+  if(/海|湾|滩|岛|湖|江|温泉|湿地/.test(name)) return '亲水休闲，适合拍照，注意防晒';
+  if(/基地|公园|动物园|植物园|乐园/.test(name)) return '适合慢慢逛，亲子同行尤其推荐';
+  return '打卡'+name+'，建议提前查好开放时间与门票';
+}
+
+/* 把活动列表排成带时间段的日程：自动插入午餐/晚餐，并在活动间插入通行时间。
+ * dest 用于按经纬度估算两活动间的真实通行时间（近步行/远打车）。 */
+function buildSchedule(items,dest){
+  dest=dest||(window.__lastResult&&window.__lastResult.destination);
+  /* 人类作息：09:00 出门；12:00–13:30 午餐+午休；18:00–19:15 晚餐；21:00 前收工。
+   * 单个活动最多 3 小时，避免一个景点排掉大半天；排不下的明确标"改天"，不硬塞。 */
+  const START=540, LUNCH=720, LUNCH_END=810, DINNER=1080, DINNER_END=1155, CURFEW=1260;
+  let t=START,lunchDone=false,dinnerDone=false;
+  const out=[];
+  const meal=(start,end,name,desc)=>out.push({start:fmtClock(start),end:fmtClock(end),name,type:'用餐',durMin:end-start,desc,travelNext:'',travelMin:0});
+  items.forEach((it,i)=>{
+    let dur=Math.min(it.durMin||estimateDuration(it.name),180);
+    // 活动会跨过中午 → 先吃午饭并午休（保证 12:00–13:30 这个人类饭点，不把活动切在饭点上）
+    if(!lunchDone && t+dur>LUNCH){
+      meal(LUNCH,LUNCH_END,'午餐 + 午休','先吃饭歇半小时，下午再逛，别硬撑');
+      t=LUNCH_END;lunchDone=true;
+    }
+    // 活动会跨过晚饭点 → 先吃晚饭
+    if(!dinnerDone && t+dur>DINNER){
+      meal(DINNER,DINNER_END,'晚餐 · 当地特色','吃顿正餐再继续，避免饿着赶场');
+      t=DINNER_END;dinnerDone=true;
+    }
+    // 超过 21:00 还排不下：明确标为改天，绝不排到深夜
+    if(t+dur>CURFEW){
+      out.push({start:'—',end:'—',name:it.name,type:'改天',durMin:dur,
+        desc:'今天时间不够，建议改天或加到别的天（人口密集景点别赶夜场）',travelNext:'',travelMin:0});
+      return;
+    }
+    const start=t;t+=dur;
+    // 通行时间按两个活动的真实地理距离估算（无坐标时退回旧轮换规则）
+    let tr;
+    if(i<items.length-1 && items[i+1].type!=='改天'){
+      const a=itemCoord(it,dest),b=itemCoord(items[i+1],dest);
+      if(a&&b&&CITY_COORD[dest]) tr=travelByDistance(geoDistanceKm(a,b));
+      else tr=estimateTravel(i);
+    }
+    out.push({
+      start:fmtClock(start),end:fmtClock(t),
+      name:it.name,type:it.type||'景点',durMin:dur,desc:it.desc||'',
+      travelNext:tr?tr.mode+' '+tr.minutes+' 分钟':'',
+      travelMin:tr?tr.minutes:0
+    });
+    if(tr) t+=tr.minutes;
+  });
+  // 当天有活动但还没吃晚饭，且没到 21:00 → 补一顿收尾晚餐
+  if(!dinnerDone && items.length && t<CURFEW-75){
+    const s=Math.max(t,DINNER);
+    meal(s,s+75,'晚餐 · 当地特色','结束一天的行程，好好吃一顿');
+  }
+  return out;
+}
+
+/* 根据目的地城市库、天数、偏好，把景点池分配到每一天，
+ * 并为每一天生成带时间段、停留时长与通行时间的详细日程。 */
+/* 把聊天里提到的活动（做手工、看电影、吃火锅等）就近插入行程：
+ * 每个活动找地图上离它最近的 2 个景点中、当天活动最少的一天插入。
+ * 已安排在行程里的同名活动不再重复插入。返回 {items, usedEvents}。 */
+function insertMentionedEvents(itemsByDay,result){
+  const dest=result.destination;
+  const usedEvents=[];
+  // 聊天里 kind=event 的提及（排除被否决的）
+  const events=(result.mentions||[]).filter(m=>m.kind==='event'&&m.stance!=='neg')
+    .map(m=>({name:m.name,coord:(m.lng!=null?[m.lng,m.lat]:null),count:m.count}));
+  events.forEach(ev=>{
+    // 所有天里是否已有该活动
+    const exists=itemsByDay.some(items=>items.some(it=>it.name===ev.name||it.name.includes(ev.name)||ev.name.includes(it.name)));
+    if(exists) return;
+    const evCoord=ev.coord|| (CITY_COORD[dest]?getSpotCoord(ev.name,dest):null);
+    // 找离该活动最近的景点所在的那天（就近安排，而非随便塞一天）
+    let bestDay=0,bestDist=Infinity;
+    itemsByDay.forEach((items,di)=>{
+      items.forEach(it=>{
+        const d=geoDistanceKm(evCoord,itemCoord(it,dest));
+        if(d<bestDist){bestDist=d;bestDay=di;}
+      });
+    });
+    if(!itemsByDay[bestDay]) return;
+    // 插到当天离它最近的活动之后
+    const dayItems=itemsByDay[bestDay];
+    let insertAt=dayItems.length;
+    if(evCoord){
+      let nb=Infinity;
+      dayItems.forEach((it,i)=>{
+        const d=geoDistanceKm(evCoord,itemCoord(it,dest));
+        if(d<nb){nb=d;insertAt=i+1;}
+      });
+    }
+    dayItems.splice(insertAt,0,{
+      name:ev.name,type:'体验',durMin:estimateDuration(ev.name),
+      desc:'聊天里提到的活动，已就近安排在这段行程附近',
+      _coord:evCoord||undefined
+    });
+    usedEvents.push(ev.name);
+  });
+  return usedEvents;
+}
+
+function generateItinerary(result){
+  let days = Math.max(1, Math.min(result.days||3, 15));
+  const city = CITY_DB[result.destination];
+  const itinerary=[];
+  const prefs=result.preferences||[];
+
+  if(city){
+    const foods=[...city.food];
+    const dest=result.destination;
+    const valid=(result.mentions||[]).filter(m=>m.stance!=='neg'); // 被否决的不做
+    /* ① 只取聊天明确提到的景点，绝不拿城市库景点补齐正式行程 */
+    const mentionedSpots=valid.filter(m=>m.kind==='spot').map(m=>m.name)
+      .filter(n=>city.spots.includes(n)||SPOT_TO_CITY[n]===dest||SPOT_COORD[n]);
+    const spotItems=[...new Set(mentionedSpots)].map(s=>({
+      name:s,type:'景点',durMin:estimateDuration(s),desc:describeSpot(s,dest,foods),_mentioned:true
+    }));
+    /* ② 聊天提到的活动：按类别去重（同类活动不做两回），并落到离得最近的具体地点 */
+    const seenGroup=new Set();
+    const activityItems=[];
+    const usedAnchors=spotItems.map(it=>matchSpotKey(it.name)||it.name); // 已占用的锚点：先排除行程里已有的景点，避免活动点与景点重合
+    result._usedEvents=[];
+    valid.filter(m=>m.kind==='event').forEach(m=>{
+      const cat=activityCategory(m.name);
+      if(seenGroup.has(cat.group)) return; // 火锅/串串、陶艺/手工等同类只安排一次
+      seenGroup.add(cat.group);
+      result._usedEvents.push(m.name);
+      // 以已提到的景点为参照，找离这个活动最近的景点作为"上一站"
+      const evCoord=(m.lng!=null?[m.lng,m.lat]:null);
+      let prev=CITY_COORD[dest],bd=Infinity;
+      spotItems.forEach(it=>{
+        const d=geoDistanceKm(evCoord||CITY_COORD[dest],itemCoord(it,dest));
+        if(d<bd){bd=d;prev=itemCoord(it,dest);}
+      });
+      activityItems.push(resolveActivityPOI(m.name,dest,prev,usedAnchors));
+    });
+    /* ③ 合并成一条顺路链：景点先按最近邻排，活动再插到离它最近的位置，最后整体重排 */
+    let chain=nearestNeighborOrder(spotItems,dest);
+    activityItems.forEach(p=>{
+      const pc=p._coord||CITY_COORD[dest];
+      let insertAt=chain.length,nb=Infinity;
+      chain.forEach((it,i)=>{
+        const d=geoDistanceKm(pc,itemCoord(it,dest));
+        if(d<nb){nb=d;insertAt=i+1;}
+      });
+      chain.splice(insertAt,0,p);
+    });
+    chain=nearestNeighborOrder(chain,dest);
+    /* ④ 分天：按"人一天玩得完"的容量动态分配。
+     * 一天排不下（超过 21:00 收工）的活动，自动顺延到后面几天；天数不够就自动加天。 */
+    const CAP=3*60+150; // 一天约 4.5 小时有效游玩（含午休晚餐，09:00–21:00 内留足缓冲）
+    const itemsByDay=[];
+    let dayLoad=0;
+    chain.forEach(it=>{
+      const cost=Math.min(it.durMin||estimateDuration(it.name),180);
+      // 当前天已有内容且再加会超容量 → 顺延到新的一天（不设上限，排完为止）
+      if(itemsByDay.length && dayLoad+cost>CAP){itemsByDay.push([]);dayLoad=0;}
+      if(!itemsByDay.length) itemsByDay.push([]);
+      itemsByDay[itemsByDay.length-1].push(it);
+      dayLoad+=cost;
+    });
+    // 实际所需天数可能多于用户设定：自动延长，保证"做不完就放后面几天"
+    if(itemsByDay.length>days){days=itemsByDay.length;result.days=days;result.daysNote='按行程容量自动顺延';}
+    while(itemsByDay.length<days) itemsByDay.push([]);
+    /* ⑤ 没提到的景点全部进可选池：不点就绝不进正式行程 */
+    const usedNames=new Set();
+    itemsByDay.forEach(items=>items.forEach(it=>usedNames.add(it.name)));
+    const optionalPool=city.spots.filter(s=>!usedNames.has(s))
+      .map(s=>({name:s,type:'景点',durMin:estimateDuration(s),desc:describeSpot(s,dest,foods)}));
+
+    for(let d=0;d<days;d++){
+      const items=itemsByDay[d]; // 链本身已是全局顺路顺序，不再逐天重排，避免跨天折返
+      const schedule=buildSchedule(items,dest);
+      const playMin=schedule.filter(x=>x.type!=='用餐'&&x.type!=='改天').reduce((s,x)=>s+x.durMin,0);
+      const travelMin=schedule.reduce((s,x)=>s+(x.travelMin||0),0);
+      const acts=items.map(x=>({name:x.name,type:x.type}));
+      let title;
+      if(d===0) title='抵达 '+dest+' · 市区初体验';
+      else if(d===days-1) title='深度体验 · 返程前自由安排';
+      else title=dest+' 深度游 · 第 '+(d+1)+' 天';
+      itinerary.push({
+        day:d+1,title,acts,schedule,items,
+        optional: optionalPool.map(o=>({...o})), // 每天都给可选池，可加到任意一天
+        summary:{playMin,travelMin},
+        meal: '', // 没提到的美食不自动加；聊天提到火锅等会作为具体地点进入行程
+        tip: items.length
+          ? (d===days-1?'最后一天，记得留出返程时间；本行程只含你提到的地点与活动。':'只排你提到的地点/活动，路线按地理就近；没提到的在下方可选池，点了才会加。')
+          : '这天聊天里没提到具体安排 —— 留白休息，或从下方可选池挑几个加进来。'
+      });
+    }
+  }else{
+    // 通用模板（无城市库时也能带时间段）
+    for(let d=1;d<=days;d++){
+      let items;
+      if(d===1) items=[
+        {name:'抵达 '+result.destination+'，办理入住',type:'交通',durMin:90,desc:'放好行李再出门'},
+        {name:'周边熟悉 + 市区漫步',type:'自由',durMin:120,desc:'随便走走，感受当地氛围'},
+        {name:'当地特色晚餐',type:'美食',durMin:75,desc:'试试本地招牌菜'}
+      ];
+      else if(d===days) items=[
+        {name:'睡到自然醒，自由活动',type:'自由',durMin:120,desc:'别排太满'},
+        {name:'购买伴手礼',type:'购物',durMin:90,desc:'记得留返程时间'},
+        {name:'返程',type:'交通',durMin:90,desc:'提前出发去车站/机场'}
+      ];
+      else items=[
+        {name:result.destination+' 地标 / 必打卡景点',type:'景点',durMin:150,desc:'提前查好开放时间与门票'},
+        {name:'当地特色体验项目',type:'体验',durMin:120,desc:'按兴趣选择'},
+        {name:'美食探店',type:'美食',durMin:75,desc:'错峰用餐体验更好'}
+      ];
+      const schedule=buildSchedule(items,result.destination);
+      const playMin=schedule.filter(x=>x.type!=='用餐').reduce((s,x)=>s+x.durMin,0);
+      const travelMin=schedule.reduce((s,x)=>s+(x.travelMin||0),0);
+      itinerary.push({
+        day:d,title:'第 '+d+' 天 · '+(d===1?'抵达日':d===days?'返程日':'游玩日'),
+        acts:items.map(x=>({name:x.name,type:x.type})),schedule,items,optional:[],
+        summary:{playMin,travelMin},meal:'',tip:'详细景点可根据实时攻略补充。'
+      });
+    }
+  }
+  return itinerary;
+}
+
+/* -------------------- ⑤ 渲染层 -------------------- */
+
+/* 把用户输入里的特殊字符转义，防止 XSS */
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+/* 高亮句子里的目的地名 */
+function highlight(text,dest){
+  let t=esc(text);
+  if(dest) t=t.split(dest).join('<mark>'+esc(dest)+'</mark>');
+  return t;
+}
+
+/* 主渲染函数：把分析结果对象渲染成 HTML */
+function renderResult(r){
+  const panel=document.getElementById('resultContent');
+  const empty=document.getElementById('emptyState');
+  empty.style.display='none';
+  panel.style.display='block';
+
+  // 概要条（手动选点时不需要"置信度"，改为说明已按选择定制）
+  const conf=Math.round((r.confidence||0.75)*100);
+  const confHtml = r.manual
+    ? '<div class="confidence"><span>已按你选择的地点与偏好定制</span></div>'
+    : `<div class="confidence"><span>置信度</span><div class="track"><div class="fill" style="width:${conf}%"></div></div><b>${conf}%</b></div>`;
+  let html=`
+  <div class="summary-card">
+    <div class="kicker">${r.manual?'按你的选择生成':(r.mode==='AI 增强'?'AI 增强分析':'本地智能分析')} · 攻略</div>
+    <h2>${esc(r.destination||'未识别')} <span>${r.days} 天</span>
+      <span style="font-size:12px;font-weight:600;color:var(--ink-2);margin-left:8px">
+        <button class="btn btn-sub" id="daysMinus" style="padding:3px 9px;font-size:13px" title="减少一天">−</button>
+        <button class="btn btn-sub" id="daysPlus" style="padding:3px 9px;font-size:13px" title="增加一天">+</button>
+      </span>
+    </h2>
+    <div class="sub">${r.timeWindow?'预计时间：'+esc(r.timeWindow)+'　·　':''}${r.daysNote?'天数依据：'+esc(r.daysNote):''}</div>
+    ${confHtml}
+  </div>`;
+
+  // 信息网格
+  html+=`<div class="info-grid">
+    <div class="info"><div class="label">主目的地</div><div class="value">${esc(r.destination||'—')}</div></div>
+    <div class="info"><div class="label">游玩时长</div><div class="value">${r.days} 天${r.days>=2?' '+(r.days-1)+' 晚':''}</div></div>
+    <div class="info"><div class="label">时间窗口</div><div class="value small">${esc(r.timeWindow||'未明确')}</div></div>
+    <div class="info"><div class="label">同行人</div><div class="value small">${r.companions.length?esc(r.companions.join('、')):'未明确'}</div></div>
+    <div class="info"><div class="label">预算</div><div class="value small">${esc(r.budget||'未明确')}</div></div>
+    <div class="info"><div class="label">偏好标签</div><div class="chips">${r.preferences.map(p=>'<span class="chip">'+esc(p)+'</span>').join('')}</div></div>
+  </div>`;
+
+  // 住宿推荐 + 预算明细
+  const budget=buildBudget(r);
+  html+=`<div class="sec-title"><span class="bar"></span>住哪儿 · 每晚价格</div>
+  <div class="stay-box">
+    <div class="stay-area">推荐区域：<b>${esc(budget.stay.areas.join(' / '))}</b>　·　共 ${budget.nights} 晚</div>
+    <div class="stay-opts">${budget.stayTypes.map(t=>`<div class="stay-opt ${t.key==='comf'?'reco':''}">
+      <div class="t">${esc(t.label)}${t.key==='comf'?' · 推荐':''}</div>
+      <div class="p">${money(t.price)}<span style="font-size:11px;color:var(--ink-3);font-weight:400"> / 晚</span></div>
+      <div class="d">${esc(t.desc)}<br>${budget.nights} 晚约 ${money(t.total)}</div>
+    </div>`).join('')}</div>
+  </div>`;
+  html+=`<div class="sec-title"><span class="bar"></span>花费预算（人均 · 估算）</div>
+  <div class="budget-box">
+    <div class="budget-row"><span>游玩 / 门票 / 体验</span><b>${money(budget.perPerson.items)}</b></div>
+    <div class="budget-row"><span>餐饮（${budget.days.reduce((s,d)=>s+d.meals/60,0)} 顿 × 约 ¥60）</span><b>${money(budget.perPerson.meals)}</b></div>
+    <div class="budget-row"><span>市内交通</span><b>${money(budget.perPerson.travel)}</b></div>
+    <div class="budget-row"><span>住宿（按舒适型 ${budget.nights} 晚）</span><b>${money(budget.stayTypes[1].total)}</b></div>
+    <div class="budget-total"><span>合计（人均）</span><span>${money(budget.perPerson.days+budget.stayTypes[1].total)}</span></div>
+    <div class="budget-note">按舒适型住宿估算；选经济型约 ${money(budget.perPerson.days+budget.stayTypes[0].total)}，高档约 ${money(budget.perPerson.days+budget.stayTypes[2].total)}。单价为参考区间，实际以预订时为准；同行人分摊房费后人均住宿更低。</div>
+  </div>`;
+  // 每天行程里每项显示花费
+  window.__budget=budget;
+
+  // 备选目的地
+  if(r.alternatives && r.alternatives.length){
+    html+=`<div class="sec-title"><span class="bar"></span>${r.manual?'其他备选方案':'聊天里提到过的其他方案'}</div>
+      <div class="chips">${r.alternatives.map(a=>'<span class="chip alt">'+esc(a.name)+(a.score?' · '+a.score+' 分':'')+'</span>').join('')}</div>`;
+  }
+
+  // 决策证据
+  if(r.evidence && r.evidence.length){
+    const tagName={pos:'倾向',neg:'否决',time:'时间',info:'线索'};
+    html+=`<div class="sec-title"><span class="bar"></span>判断依据（原话摘录）</div><div class="evidence">`;
+    r.evidence.slice(0,8).forEach(e=>{
+      html+=`<div class="ev"><span class="tag ${esc(e.type)}">${tagName[e.type]||'线索'}</span><span>${highlight(e.text,r.destination)}</span></div>`;
+    });
+    html+=`</div>`;
+  }
+
+  // 行程时间轴
+  html+=`<div class="sec-title"><span class="bar"></span>${r.days} 天行程建议</div><div class="timeline">`;
+  (r.itinerary||[]).forEach(d=>{
+    const dayCost=(window.__budget&&window.__budget.days||[]).find(x=>x.day===d.day);
+    const sum=d.summary?`<div class="dsum">
+      <span>游玩 <b>${fmtDur(d.summary.playMin)}</b></span>
+      <span>通行 <b>${fmtDur(d.summary.travelMin)}</b></span>
+      <span>当日花费 <b>${money(dayCost?dayCost.total:0)}</b></span>
+    </div>`:'';
+    const sched=(d.schedule&&d.schedule.length)?`<div class="sched">${d.schedule.map(s=>
+      `<div class="srow">
+        <span class="stime">${s.type==='改天'?'建议改天':esc(s.start)+'–'+esc(s.end)}</span>
+        <span class="sbody"><b>${esc(s.name)}</b>${s.type!=='用餐'&&s.type!=='改天'?`<span class="scost">约 ${money(itemCost(s))}</span>`:''}${s.desc?'<span class="sdesc">'+esc(s.desc)+'</span>':''}</span>
+        <span class="sdur">停留 ${fmtDur(s.durMin)}</span>
+      </div>`+(s.travelNext?`<div class="stravel">↳ 通行：${esc(s.travelNext)}</div>`:'')
+    ).join('')}</div>`:
+      `<ul class="acts">${(d.acts||[]).map(a=>'<li>'+esc(a.name)+' <span style="color:#94a3b8;font-size:11px">'+(a.type?'['+esc(a.type)+']':'')+'</span></li>').join('')}</ul>`;
+    html+=`<div class="day"><div class="day-card">
+      <div class="day-head"><h4>Day ${d.day} · ${esc(d.title)}</h4>
+        <span style="display:flex;gap:6px;align-items:center">
+          <button class="btn btn-sub" style="padding:5px 10px;font-size:11.5px" data-edit-day="${d.day}">编辑此日</button>
+          <span class="pill">${d.day===1?'抵达':d.day===r.days?'返程':'游玩'}</span>
+        </span>
+      </div>
+      ${sum}${sched}
+      ${(d.optional&&d.optional.length)?`<div class="opt-pool" data-day="${d.day}">
+        <div class="opt-title">＋ 聊天没提到 · 可选项（点一下才加入） <span>点击就近插入当天</span></div>
+        <div class="opt-chips">${d.optional.map((o,i)=>`<button type="button" class="opt-chip" data-opt-day="${d.day}" data-opt-i="${i}">+ ${esc(o.name)}</button>`).join('')}</div>
+      </div>`:''}
+      <div class="day-editor" id="editor-${d.day}" style="display:none"></div>
+      ${d.meal?'<div class="hint">'+esc(d.meal)+'</div>':''}
+      <div class="hint">提示：${esc(d.tip||'')}</div>
+    </div></div>`;
+  });
+  html+=`</div>`;
+
+  // 地图模块（简单经纬度小地图，兼容离线）
+  html+=renderMapBlock(r);
+
+  // 操作按钮
+  html+=`<div class="row" style="margin-top:20px;border-top:1px dashed var(--line);padding-top:16px">
+    <button class="btn btn-sub" id="copyBtn">复制完整攻略</button>
+    <button class="btn btn-sub" id="downloadBtn">下载为 txt</button>
+    <button class="btn btn-sub" id="downloadGeoJSONBtn">导出 GeoJSON 文件</button>
+    <button class="btn btn-main" id="pushGISBtn" style="flex:none;background:linear-gradient(135deg,#0891b2,#2563eb)">推送到 minigis</button>
+  </div>`;
+
+  panel.innerHTML=html;
+
+  // 绑定导出按钮
+  document.getElementById('copyBtn').onclick=()=>copyGuide(r);
+  document.getElementById('downloadBtn').onclick=()=>downloadGuide(r);
+  const geoBtn=document.getElementById('downloadGeoJSONBtn');
+  if(geoBtn) geoBtn.onclick=()=>downloadGeoJSON(r);
+  const pushBtn=document.getElementById('pushGISBtn');
+  if(pushBtn) pushBtn.onclick=()=>pushToMiniGIS(r);
+
+  // 绑定"编辑此日"按钮
+  panel.querySelectorAll('[data-edit-day]').forEach(btn=>{
+    btn.onclick=()=>toggleDayEditor(r,parseInt(btn.dataset.editDay,10));
+  });
+
+  // 绑定可选景点：点一下就近插入当天并重排
+  panel.querySelectorAll('[data-opt-day]').forEach(btn=>{
+    btn.onclick=()=>addOptionalSpot(r,parseInt(btn.dataset.optDay,10),parseInt(btn.dataset.optI,10));
+  });
+
+  // 绑定总天数增减：实时重生成行程
+  const minus=document.getElementById('daysMinus'),plus=document.getElementById('daysPlus');
+  if(minus) minus.onclick=()=>changeTripDays(r,-1);
+  if(plus) plus.onclick=()=>changeTripDays(r,1);
+
+  // 初始化地图（腾讯地图脚本异步加载，initMap 内部会等 TMap 就绪）
+  initMap(r);
+  setTimeout(()=>initMap(r),150); // 兜底再试一次
+
+  // 保存当前结果供复制/下载使用
+  window.__lastResult=r;
+}
+
+/* ============ 行程编辑：改名、改时长、增删活动、实时重排 ============ */
+
+/* 从某天的 schedule 取出可编辑活动（排除自动生成的用餐项） */
+function dayEditableItems(d){
+  if(d.schedule && d.schedule.length){
+    return d.schedule.filter(s=>s.type!=='用餐')
+      .map(s=>({name:s.name,type:s.type,durMin:s.durMin,desc:s.desc||''}));
+  }
+  return (d.acts||[]).map(a=>({name:a.name,type:a.type||'景点',durMin:estimateDuration(a.name),desc:''}));
+}
+
+/* 打开/关闭某天的编辑面板 */
+function toggleDayEditor(r,dayNum){
+  const box=document.getElementById('editor-'+dayNum);
+  if(!box) return;
+  if(box.style.display!=='none'){box.style.display='none';box.innerHTML='';return;}
+  box.style.display='block';
+  const d=r.itinerary.find(x=>x.day===dayNum);
+  if(!d) return;
+  const items=dayEditableItems(d);
+  window.__editState=window.__editState||{};
+  window.__editState[dayNum]=JSON.parse(JSON.stringify(items));
+
+  // 关键：输入框只在「打开 / 增删活动」时重建；打字时只刷新预览区，
+  // 绝不重写 input 的 innerHTML，否则光标丢失，用户只能一个字一个字点着打。
+  const renderRows=()=>{
+    const cur=window.__editState[dayNum];
+    const rows=cur.map((it,i)=>`<div class="erow" style="display:grid;grid-template-columns:1fr 84px 92px 30px;gap:6px;align-items:center;margin-bottom:6px">
+      <input type="text" value="${esc(it.name)}" data-edit="name" data-i="${i}" style="width:100%;padding:6px 8px;border:1.5px solid var(--line);border-radius:8px;font-size:12px">
+      <input type="number" value="${it.durMin}" min="10" max="720" step="5" data-edit="dur" data-i="${i}" title="停留分钟" style="width:100%;padding:6px 4px;border:1.5px solid var(--line);border-radius:8px;font-size:12px">
+      <select data-edit="type" data-i="${i}" style="width:100%;padding:6px 4px;border:1.5px solid var(--line);border-radius:8px;font-size:12px">
+        ${['景点','美食','购物','交通','自由','体验'].map(t=>`<option ${t===it.type?'selected':''}>${t}</option>`).join('')}
+      </select>
+      <button class="btn btn-sub" style="padding:5px 0;font-size:12px" data-del="${i}" title="删除">×</button>
+    </div>`).join('');
+    box.innerHTML=`<div style="background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px">
+      <div style="font-size:11.5px;color:var(--ink-3);margin-bottom:7px">直接改名称 / 停留分钟 / 类型；下方时间立即重排，改完点「应用到攻略」</div>
+      <div id="editRows-${dayNum}">${rows}</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn btn-sub" id="addAct-${dayNum}" style="padding:6px 10px;font-size:12px">+ 添加活动</button>
+        <button class="btn btn-main" id="applyAct-${dayNum}" style="padding:6px 12px;font-size:12px;flex:none">应用到攻略</button>
+      </div>
+      <div id="editPreview-${dayNum}"></div>
+    </div>`;
+    // 绑定输入：只更新数据与预览，不碰输入框 DOM
+    box.querySelectorAll('[data-edit]').forEach(el=>{
+      el.oninput=()=>{
+        const i=parseInt(el.dataset.i,10),field=el.dataset.edit;
+        const v=field==='dur'?Math.max(10,parseInt(el.value,10)||60):el.value;
+        window.__editState[dayNum][i][field]=v;
+        renderPreview(); // 不调用 renderRows，光标保持
+      };
+    });
+    box.querySelectorAll('[data-del]').forEach(el=>{
+      el.onclick=()=>{window.__editState[dayNum].splice(parseInt(el.dataset.del,10),1);renderRows();renderPreview();};
+    });
+    document.getElementById('addAct-'+dayNum).onclick=()=>{
+      window.__editState[dayNum].push({name:'新活动',type:'景点',durMin:90,desc:''});
+      renderRows();renderPreview();
+      // 聚焦到新加的输入框，方便直接打字
+      const inputs=box.querySelectorAll('[data-edit="name"]');
+      if(inputs.length){const last=inputs[inputs.length-1];last.focus();last.select();}
+    };
+    document.getElementById('applyAct-'+dayNum).onclick=()=>{
+      const items=window.__editState[dayNum];
+      const schedule=buildSchedule(items);
+      const dd=r.itinerary.find(x=>x.day===dayNum);
+      dd.schedule=schedule;
+      dd.acts=items.map(x=>({name:x.name,type:x.type}));
+      dd.summary={
+        playMin:schedule.filter(x=>x.type!=='用餐').reduce((s,x)=>s+x.durMin,0),
+        travelMin:schedule.reduce((s,x)=>s+(x.travelMin||0),0)
+      };
+      delete window.__editState[dayNum];
+      renderResult(r);
+      toast('已更新 Day '+dayNum+' 行程与时间');
+    };
+  };
+  // 只更新预览区的时间表，输入框保持原样（这是打字不卡的关键）
+  const renderPreview=()=>{
+    const pv=document.getElementById('editPreview-'+dayNum);
+    if(!pv) return;
+    const cur=window.__editState[dayNum];
+    const preview=buildSchedule(cur);
+    const play=preview.filter(x=>x.type!=='用餐').reduce((s,x)=>s+x.durMin,0);
+    const travel=preview.reduce((s,x)=>s+(x.travelMin||0),0);
+    pv.innerHTML=`<div style="margin-top:9px;font-size:11.5px;color:var(--ink-2)">实时预览：游玩 <b>${fmtDur(play)}</b> · 通行 <b>${fmtDur(travel)}</b></div>
+      <div style="margin-top:5px">${preview.map(s=>`<div style="font-size:11.5px;padding:3px 0;border-top:1px dashed var(--line)"><span style="color:var(--brand);font-weight:700">${s.start}–${s.end}</span> ${esc(s.name)} <span style="color:var(--ink-3)">（${fmtDur(s.durMin)}）</span>${s.travelNext?`<span style="color:#b45309"> ↳ ${esc(s.travelNext)}</span>`:''}</div>`).join('')}</div>`;
+  };
+  renderRows();
+  renderPreview();
+}
+
+/* 点击可选景点：就近插入当天行程，实时重排时间并刷新结果 */
+function addOptionalSpot(r,dayNum,optIndex){
+  const d=(r.itinerary||[]).find(x=>x.day===dayNum);
+  if(!d||!d.optional||!d.optional[optIndex]) return;
+  const opt=d.optional.splice(optIndex,1)[0];
+  const items=(d.items&&d.items.length)
+    ? d.items.map(x=>({...x}))
+    : (d.schedule||[]).filter(s=>s.type!=='用餐').map(s=>({name:s.name,type:s.type,durMin:s.durMin,desc:s.desc}));
+  // 插到离它最近的活动之后，再整体做最近邻排序，保证路线仍顺路
+  const optCoord=itemCoord(opt,r.destination);
+  let insertAt=items.length,nb=Infinity;
+  items.forEach((it,i)=>{
+    const dist=geoDistanceKm(optCoord,itemCoord(it,r.destination));
+    if(dist<nb){nb=dist;insertAt=i+1;}
+  });
+  items.splice(insertAt,0,opt);
+  const ordered=nearestNeighborOrder(items,r.destination);
+  const schedule=buildSchedule(ordered,r.destination);
+  d.items=ordered;
+  d.schedule=schedule;
+  d.acts=ordered.map(x=>({name:x.name,type:x.type}));
+  d.summary={
+    playMin:schedule.filter(x=>x.type!=='用餐').reduce((s,x)=>s+x.durMin,0),
+    travelMin:schedule.reduce((s,x)=>s+(x.travelMin||0),0)
+  };
+  renderResult(r);
+  toast('已加入 Day '+dayNum+'：'+opt.name+'（已就近重排）');
+}
+
+/* 增减总天数：保留现有每天的编辑内容，重排/补齐天数后实时刷新 */
+function changeTripDays(r,delta){
+  const newDays=Math.max(1,Math.min(15,r.days+delta));
+  if(newDays===r.days){toast('天数范围为 1–15 天');return;}
+  // 先收集每一天当前实际的活动（含用户已编辑的），作为重新分配的素材
+  const pool=[];
+  (r.itinerary||[]).forEach(d=>{
+    dayEditableItems(d).forEach(it=>pool.push(it));
+  });
+  r.days=newDays;
+  r.daysNote='手动调整';
+  // 重新生成：优先用现有活动素材填充，不足时用城市库补齐
+  r.itinerary=redistributeItinerary(r,pool);
+  window.__editState={};
+  renderResult(r);
+  toast('已调整为 '+newDays+' 天，行程自动重排');
+}
+
+/* 把活动素材按新天数重新分配到每天（简化：复用 generateItinerary，再覆盖前几天的活动） */
+function redistributeItinerary(r,pool){
+  const fresh=generateItinerary(r); // 按新天数生成基础框架
+  // 把用户已有的活动按顺序填回各天（只覆盖有内容的天，多余的仍用框架）
+  let idx=0;
+  fresh.forEach((d,di)=>{
+    const items=[];
+    // 每天分配大致均衡的活动数
+    const quota=Math.max(2,Math.ceil(pool.length/fresh.length));
+    for(let k=0;k<quota && idx<pool.length;k++){
+      items.push(JSON.parse(JSON.stringify(pool[idx++])));
+    }
+    if(items.length){
+      const schedule=buildSchedule(items);
+      d.schedule=schedule;
+      d.acts=items.map(x=>({name:x.name,type:x.type}));
+      d.summary={
+        playMin:schedule.filter(x=>x.type!=='用餐').reduce((s,x)=>s+x.durMin,0),
+        travelMin:schedule.reduce((s,x)=>s+(x.travelMin||0),0)
+      };
+    }
+  });
+  return fresh;
+}
+
+/* -------------------- 地图可视化与 GeoJSON 导出 -------------------- */
+
+/* 把结果里的所有点位抽取出来：每天的每个活动点带经纬度、时间、停留时长 */
+function extractPins(r){
+  const pins=[];
+  (r.itinerary||[]).forEach(day=>{
+    (day.schedule||[]).forEach(s=>{
+      if(s.type==='用餐') return; // 用餐不单独标点
+      // 优先用活动自带的已核实坐标，再按名称查精确库
+      let coord=s._coord||getSpotCoord(s.name,r.destination);
+      if(!coord) return; // 城市坐标也没有，宁可不标也不乱标
+      pins.push({name:s.name,day:day.day,time:s.start,end:s.end,durMin:s.durMin,type:s.type,
+        travelNext:s.travelNext||'',lng:coord[0],lat:coord[1],source:'itinerary',
+        exact:hasExactCoord(s.name,r.destination)});
+    });
+  });
+  return pins;
+}
+
+/* 把聊天里提到的地点/景点/事件转成地图点位（有坐标的才上图） */
+function extractMentionPins(r){
+  const out=[];
+  (r.mentions||[]).forEach(m=>{
+    if(m.lng==null||m.lat==null) return;
+    // 已在行程里出现过的同名点不重复标注
+    if((r.itinerary||[]).some(d=>(d.schedule||[]).some(s=>s.name===m.name))) return;
+    const exact=(m.kind==='city')?true:hasExactCoord(m.name,r.destination);
+    // 没有精确坐标的事件类提及（只知道城市、不知具体哪家店）→ 不上图，
+    // 避免在地图上标出一个看似准确、实则只是城市中心的假位置；改为在下方清单里展示。
+    if(!exact && m.kind==='event') return;
+    out.push({
+      name:m.name,source:'mention',kind:m.kind,stance:m.stance,count:m.count,quote:m.quote,
+      lng:m.lng,lat:m.lat,
+      exact:exact,
+      type:m.kind==='event'?'事件':(m.kind==='spot'?'景点':'城市')
+    });
+  });
+  return out;
+}
+
+/* 把行程按天生成 GeoJSON FeatureCollection（点 + 按天连线），兼容 minigis/QGIS/Leaflet */
+function buildGeoJSON(r){
+  const pins=extractPins(r);
+  const mentions=extractMentionPins(r);
+  const features=[];
+  // 行程点位
+  pins.forEach(p=>{
+    features.push({
+      type:'Feature',
+      geometry:{type:'Point',coordinates:[p.lng,p.lat]},
+      properties:{
+        name:p.name,source:'行程',day:'Day '+p.day,time:p.time,end:p.end,
+        stayMinutes:p.durMin,stayText:fmtDur(p.durMin),
+        costCNY:itemCost({name:p.name,type:p.type}),
+        category:p.type,travelToNext:p.travelNext,
+        markerColor:['#2563eb','#0891b2','#f59e0b','#16a34a','#9333ea','#dc2626'][(p.day-1)%6]
+      }
+    });
+  });
+  // 聊天提及点位（含被否决的地点、景点、事件）
+  mentions.forEach(p=>{
+    const color=p.stance==='neg'?'#dc2626':(p.stance==='pos'?'#16a34a':'#94a3b8');
+    features.push({
+      type:'Feature',
+      geometry:{type:'Point',coordinates:[p.lng,p.lat]},
+      properties:{
+        name:p.name,source:'聊天提及',kind:p.kind,category:p.type,
+        stance:p.stance==='pos'?'倾向':(p.stance==='neg'?'否决':'提及'),
+        count:p.count,quote:p.quote,markerColor:color,markerShape:'triangle'
+      }
+    });
+  });
+  // 按天连线（路线）
+  const byDay={};
+  pins.forEach(p=>{(byDay[p.day]=byDay[p.day]||[]).push([p.lng,p.lat]);});
+  Object.keys(byDay).forEach(d=>{
+    const line=byDay[d];
+    if(line.length>=2){
+      features.push({
+        type:'Feature',
+        geometry:{type:'LineString',coordinates:line},
+        properties:{name:'Day '+d+' 路线',day:'Day '+d,stroke:'#2563eb','stroke-width':3,'stroke-opacity':0.7}
+      });
+    }
+  });
+  return {
+    type:'FeatureCollection',
+    name:r.destination+'-'+r.days+'天行程',
+    features:features
+  };
+}
+
+/* 下载 GeoJSON 文件 */
+function downloadGeoJSON(r){
+  const gj=buildGeoJSON(r);
+  const blob=new Blob([JSON.stringify(gj,null,2)],{type:'application/geo+json;charset=utf-8'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download=r.destination+'-'+r.days+'天行程.geojson';
+  a.click();URL.revokeObjectURL(a.href);
+  toast('GeoJSON 已导出，可导入 GIS / minigis');
+}
+
+/* 一键推送行程到运行中的 minigis（小型GIS系统，默认 http://127.0.0.1:8000）。
+ * 使用它的 /api/import 接口；图层名带时间戳避免覆盖。 */
+async function pushToMiniGIS(r){
+  const base=(document.getElementById('gisUrl')?document.getElementById('gisUrl').value.trim():'')||'http://127.0.0.1:8000';
+  const gj=buildGeoJSON(r);
+  const name='旅行攻略-'+r.destination;
+  try{
+    toast('正在连接 minigis…');
+    const resp=await fetch(base.replace(/\/$/,'')+'/api/import',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:name,title:r.destination+' '+r.days+'天行程',geojson:gj})
+    });
+    const data=await resp.json().catch(()=>({}));
+    if(!resp.ok||!data.ok) throw new Error(data.error||('HTTP '+resp.status));
+    toast('已推送到 minigis：'+name+'（'+data.count+' 个要素）');
+  }catch(e){
+    // 跨域或没启动时，给出可手动操作的提示
+    alert('无法推送到 minigis（'+e.message+'）。\n\n请确认：\n1) 先运行 minigis 的「启动.bat」，服务在 '+base+'\n2) 若仍失败，请点「导出 GeoJSON 文件」后，在 minigis 界面里手动导入。');
+  }
+}
+
+/* 渲染地图模块：腾讯地图（与 minigis 同款）/ 无 Key 时纯 SVG 逐级降级 */
+function renderMapBlock(r){
+  const pins=extractPins(r);
+  const mentions=extractMentionPins(r);
+  if(!pins.length && !mentions.length) return '';
+  const legend=['#2563eb','#0891b2','#f59e0b','#16a34a','#9333ea','#dc2626']
+    .map((c,i)=>`<span><i style="background:${c}"></i>Day ${i+1}</span>`).join('')
+    + '<span><i style="background:var(--ok)"></i>聊天倾向</span>'
+    + '<span><i style="background:var(--bad)"></i>聊天否决</span>'
+    + '<span><i style="background:#94a3b8"></i>仅提及</span>'
+    + '<span><i style="background:#fff;border:2px solid #64748b"></i>约略位置</span>';
+  const pinList=pins.map((p,i)=>`<span class="pin-item" data-i="${i}">D${p.day} ${esc(p.name)}</span>`).join('')
+    + mentions.map((p,i)=>`<span class="pin-item mention s-${esc(p.stance)}" data-m="${i}">${esc(p.name)} · ${p.kind==='event'?'事件':p.kind==='spot'?'景点':'城市'}</span>`).join('');
+  // 单列一个"聊天提及全部"区（含无坐标的事件）
+  const mentionTags=(r.mentions||[]).map((m,i)=>{
+    const kindName=m.kind==='city'?'城市':(m.kind==='spot'?'景点':'事件');
+    return `<span class="mention-tag s-${esc(m.stance)}" title="${esc(m.quote)}"><b>${esc(m.name)}</b> · ${kindName}${m.count>1?' ×'+m.count:''}</span>`;
+  }).join('');
+  return `<div class="sec-title"><span class="bar"></span>行程地图</div>
+  <div class="map-wrap">
+    <div class="map-head">
+      <h4>${esc(r.destination)} · ${r.days} 天路线图</h4>
+      <div class="legend">${legend}</div>
+    </div>
+    <div class="map-stage">
+      <div id="map"></div>
+      <div class="map-ctrl">
+        <button type="button" id="mapZoomIn" title="放大">＋</button>
+        <button type="button" id="mapZoomOut" title="缩小">－</button>
+        <button type="button" id="mapFull" title="全屏放大（再点还原）">⛶</button>
+      </div>
+    </div>
+    <div class="pin-list">${pinList}</div>
+    <div class="map-tip"><b>实心点=已核实精确坐标</b>；<b>空心点=仅查到城市中心、精确位置未核实</b>（不会标到错误地点）。彩色=行程景点按天着色，绿/红/灰=聊天提及的倾向/否决/仅提及。点位可点开展开详情与放大。</div>
+    <div class="map-tip" style="font-weight:700;color:var(--ink-2)">聊天记录里提到的全部内容（含被否决与随口一提）：</div>
+    <div class="pin-list" style="padding-top:0">${mentionTags||'<span class="mention-tag">无</span>'}</div>
+    <div class="map-tip">底图为腾讯地图（与你的 minigis 同款，已做 WGS84→GCJ-02 偏移校正）；无 Key 时降级为内置坐标图。导出 GeoJSON 可推回 minigis / QGIS。</div>
+  </div>`;
+}
+
+/* 初始化地图：优先腾讯地图（与 minigis 同款），无 Key/加载失败降级 SVG。
+ * 注意：TMap 脚本是异步插入的，可能在 renderResult 之后才就绪，
+ * 因此这里用 loadTMap 回调等待；脚本 ready 后内部再画点。 */
+function initMap(r){
+  const el=document.getElementById('map');
+  if(!el) return;
+  const pins=extractPins(r);
+  const mentions=extractMentionPins(r);
+  if(!pins.length && !mentions.length) return;
+  const tmapKeyEl=document.getElementById('tmapKey');
+  const tmapKey=tmapKeyEl?tmapKeyEl.value.trim():'';
+  window.__pins=pins;window.__mentions=mentions;
+  bindMapControls();
+  if(tmapKey){
+    // 若之前已初始化过腾讯地图，先销毁容器避免重复
+    loadTMap(tmapKey,ok=>{
+      if(ok && typeof TMap!=='undefined' && TMap.Map){
+        try{ renderWithTMap(r,pins,mentions); }
+        catch(e){ console.warn('腾讯地图渲染失败，降级 SVG',e); renderFallbackMap(el,[...pins,...mentions],r); }
+      }else renderFallbackMap(el,[...pins,...mentions],r);
+    });
+  }else renderFallbackMap(el,[...pins,...mentions],r);
+}
+
+/* 地图放大/缩小/全屏控制：腾讯地图用 setZoom/getZoom，全屏切 CSS 并通知地图 resize。
+ * 每次 renderResult 都会重建 #map 及其按钮，因此这里按元素重新绑定，无重复问题。 */
+function bindMapControls(){
+  const el=document.getElementById('map');
+  if(!el) return;
+  const zoomBy=delta=>{
+    if(window.__tmap && window.__tmap.getZoom){
+      try{ window.__tmap.setZoom(Math.max(3,Math.min(20,window.__tmap.getZoom()+delta))); }catch(e){}
+    }
+  };
+  const zin=document.getElementById('mapZoomIn');
+  const zout=document.getElementById('mapZoomOut');
+  const full=document.getElementById('mapFull');
+  if(zin) zin.onclick=e=>{e.stopPropagation();zoomBy(1);};
+  if(zout) zout.onclick=e=>{e.stopPropagation();zoomBy(-1);};
+  if(full) full.onclick=e=>{
+    e.stopPropagation();
+    const isFull=el.classList.toggle('map-full');
+    document.body.style.overflow=isFull?'hidden':'';
+    // 全屏后容器尺寸变化，通知腾讯地图重算
+    if(window.__tmap && typeof window.__tmap.resize==='function'){
+      setTimeout(()=>{try{window.__tmap.resize();}catch(err){}},60);
+    }
+    // 全屏后容器尺寸变化，标签位置需重算
+    if(window.__syncMapLabels) setTimeout(()=>{try{window.__syncMapLabels();}catch(e){}},120);
+  };
+  // 双击放大：腾讯地图默认已支持，这里给降级 SVG 也补上
+  el.ondblclick=()=>{ if(!window.__tmap) zoomBy(1); };
+  // Esc 退出全屏
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape' && el.classList.contains('map-full')){
+      el.classList.remove('map-full');document.body.style.overflow='';
+      if(window.__tmap&&typeof window.__tmap.resize==='function') setTimeout(()=>{try{window.__tmap.resize();}catch(err){}},60);
+      if(window.__syncMapLabels) setTimeout(()=>{try{window.__syncMapLabels();}catch(e){}},120);
+    }
+  });
+}
+
+/* 用腾讯地图渲染行程点与聊天提及点（照搬 minigis 的 renderers）。
+ * 关键点（与 minigis 一致）：
+ *  1. WGS84 坐标先转 GCJ-02，否则国内底图有几百米偏移；
+ *  2. 圆点用 MultiPolygon 画（GL 的 MultiMarker 在本环境不稳定），而非 marker 图标；
+ *  3. 路线用 MultiPolyline；点击弹 InfoWindow。 */
+function renderWithTMap(r,pins,mentions){
+  const el=document.getElementById('map');
+  if(!el) return;
+  const L=(lon,lat)=>{
+    const gcj=wgs84ToGcj02(lon,lat);
+    return new TMap.LatLng(gcj[1],gcj[0]);   // TMap.LatLng(纬度,经度)
+  };
+  // 圆心半径随缩放自适应（照搬 minigis 的 circleRing + safeZoom）
+  let map;
+  const all=[...pins,...mentions];
+  const wgsBounds=all.length?[
+    Math.min(...all.map(p=>p.lng)),Math.min(...all.map(p=>p.lat)),
+    Math.max(...all.map(p=>p.lng)),Math.max(...all.map(p=>p.lat))
+  ]:null;
+  const centerWgs=CITY_COORD[r.destination]||
+    (wgsBounds?[(wgsBounds[0]+wgsBounds[2])/2,(wgsBounds[1]+wgsBounds[3])/2]:[104.07,30.67]);
+  const centerGcj=wgs84ToGcj02(centerWgs[0],centerWgs[1]);
+  // 若容器里残留旧的腾讯地图节点，清掉再初始化
+  el.innerHTML='';
+  map=new TMap.Map(el,{
+    center:new TMap.LatLng(centerGcj[1],centerGcj[0]),
+    zoom:12, viewMode:'2D', pitch:0, rotation:0
+  });
+  window.__tmap=map;
+
+  /* ---------- 点位名称标签覆盖层 ----------
+   * 腾讯 GL JS 未提供 project()/Label 接口，因此用 Web Mercator 公式自行推算
+   * 每个经纬度对应的容器像素坐标，把名称画在 HTML 覆盖层上：
+   *   1) 底图仍是腾讯地图（真实道路、真实 POI 位置）；
+   *   2) 每个点都有名字气泡，肉眼直接能读到"这里是宽窄巷子/大熊猫基地"；
+   *   3) 拖动、缩放时实时重算位置，始终贴合地图上的点。 */
+  const labelLayer=document.createElement('div');
+  labelLayer.className='map-labels';
+  el.appendChild(labelLayer);
+  // 经纬度 → 世界像素（Web Mercator, zoom z, 256px 瓦片）
+  function worldPx(lng,lat,z){
+    const n=Math.pow(2,z);
+    const x=(lng+180)/360*n*256;
+    const s=Math.sin(lat*Math.PI/180);
+    const y=(0.5-Math.log((1+s)/(1-s))/(4*Math.PI))*n*256;
+    return [x,y];
+  }
+  // 更新所有标签位置（缩放/平移后调用）
+  function syncLabels(){
+    const z=safeZoom();
+    const c=map.getCenter();
+    const cw=el.clientWidth||647, ch=el.clientHeight||340;
+    const [ccx,ccy]=worldPx(c.lng,c.lat,z);
+    const halfW=cw/2, halfH=ch/2;
+    const nodes=labelLayer.querySelectorAll('.map-label');
+    // 记录已占用的位置，用于把重叠的标签上下错开（避免几个点挤成一坨）
+    const placed=[];
+    nodes.forEach(node=>{
+      const lng=parseFloat(node.dataset.lng), lat=parseFloat(node.dataset.lat);
+      if(isNaN(lng)||isNaN(lat)) return;
+      const [px,py]=worldPx(lng,lat,z);
+      let x=px-ccx+halfW, y=py-ccy+halfH;
+      // 超出容器就隐藏，避免标签溢出到面板外
+      if(x<-40||x>cw+40||y<-30||y>ch+30){node.style.display='none';return;}
+      node.style.display='';
+      // 与已放置标签重叠检测：同位置（坐标相同）的标签上下错开
+      let guard=0;
+      while(guard<12 && placed.some(q=>Math.abs(q.x-x)<70 && Math.abs(q.y-y)<20)){
+        y-=22;guard++;
+      }
+      placed.push({x,y});
+      node.style.left=x+'px';
+      node.style.top=(y-12)+'px';
+      node.style.zIndex=1000+placed.length;
+    });
+  }
+
+  function safeZoom(){
+    let z=map&&map.getZoom?map.getZoom():12;
+    z=Number(z);
+    if(!isFinite(z)||z<8) z=12;
+    if(z>20) z=20;
+    return z;
+  }
+  // 用 12 边形近似圆点，半径(米)随缩放自适应
+  function circleRing(lon,lat,metres){
+    const dLat=metres/111320.0;
+    const dLon=dLat/Math.max(Math.cos(lat*Math.PI/180),1e-6);
+    const out=[];
+    for(let i=0;i<12;i++){
+      const a=Math.PI*2*i/12;
+      out.push(L(lon+dLon*Math.cos(a),lat+dLat*Math.sin(a)));
+    }
+    out.push(out[0]);
+    return out;
+  }
+
+  const colors=['#2563eb','#0891b2','#f59e0b','#16a34a','#9333ea','#dc2626'];
+  const info=new TMap.InfoWindow({map:map,position:new TMap.LatLng(centerGcj[1],centerGcj[0]),offset:{x:0,y:-16},content:''});
+  info.close();
+
+  // 1) 路线（按天连线），用 WGS84->GCJ 后的点
+  const byDay={};
+  pins.forEach(p=>{(byDay[p.day]=byDay[p.day]||[]).push(p);});
+  Object.keys(byDay).forEach(d=>{
+    const ps=byDay[d];
+    if(ps.length<2) return;
+    new TMap.MultiPolyline({
+      map:map, zIndex:20,
+      styles:{ s:new TMap.PolylineStyle({color:colors[(parseInt(d)-1)%6],width:4,lineCap:'round',showArrow:true,arrowOptions:{space:60}}) },
+      geometries:[{id:'route'+d,styleId:'s',paths:[ps.map(p=>L(p.lng,p.lat))]}]
+    });
+  });
+
+  // 2) 点位：改用原生 Marker + 文字标签。
+  //    旧实现用 MultiPolygon 画小圆点，zoom=12 时直径仅约 11 像素且多个点挤在市区几公里内，
+  //    肉眼几乎看不见（用户反馈"地图里这些点都没有"）。改为 Marker 后每个点带名称气泡，一眼可辨。
+  const groups={}; // styleId -> {color, exact, pts:[p]}
+  function addGroup(key,color,p){
+    if(!groups[key]) groups[key]={color:color,exact:p.exact!==false,pts:[]};
+    groups[key].pts.push(p);
+  }
+  pins.forEach(p=>addGroup('d'+p.day+(p.exact===false?'u':''),colors[(p.day-1)%6],p));
+  mentions.forEach(p=>{
+    const base=p.stance==='neg'?'#dc2626':(p.stance==='pos'?'#16a34a':'#94a3b8');
+    addGroup('m'+(p.stance==='neg'?'neg':p.stance==='pos'?'pos':'neu')+(p.exact===false?'u':''),base,p);
+  });
+
+  // 3) 生成点位气泡内容（点击时显示）
+  function buildPinInfo(p){
+    const warn=p.exact===false?'<br><span style="color:#b45309">⚠ 精确位置未核实，此点为城市中心约略位置</span>':'';
+    if(p.source==='mention'){
+      return `<b>${esc(p.name)}</b> · ${esc(p.type)}<br>${p.stance==='neg'?'否决':p.stance==='pos'?'倾向':'仅提及'}${p.count>1?' ×'+p.count:''}<br><i>${esc(p.quote||'')}</i>${warn}`;
+    }
+    return `<b>Day ${p.day} · ${esc(p.name)}</b><br>${esc(p.time)}–${esc(p.end)} · 停留 ${fmtDur(p.durMin)}<br>${esc(p.travelNext||'')}${warn}`;
+  }
+
+  // 4) 用原生 Marker 画点：每个点带名称气泡，点大、文字清楚
+  const markerStyles={};
+  Object.keys(groups).forEach(k=>{
+    const g=groups[k];
+    markerStyles[k]={
+      width:18,height:18,anchor:{x:9,y:9},
+      color:g.exact?g.color:'#94a3b8',
+      borderWidth:2,borderColor:'#ffffff',borderRadius:9
+    };
+  });
+  const geoms=[];
+  Object.keys(groups).forEach(k=>{
+    groups[k].pts.forEach(p=>{
+      const c=wgs84ToGcj02(p.lng,p.lat);
+      const isMention=p.source==='mention';
+      const label=(isMention?'':'D'+p.day+' ')+p.name+(p.exact===false?'（约略）':'');
+      geoms.push({
+        id:'p'+geoms.length, styleId:k,
+        position:new TMap.LatLng(c[1],c[0]),
+        properties:{title:label,content:label,textContent:label}
+      });
+    });
+  });
+  // 5) 画圆点：用 MultiPolygon 画实心大圆点（半径放大到肉眼可见）
+  const styles={};
+  Object.keys(groups).forEach(k=>{
+    const g=groups[k];
+    styles[k]=new TMap.PolygonStyle({
+      color:g.exact?g.color:'#94a3b8',showBorder:true,borderColor:'#ffffff',borderWidth:2
+    });
+  });
+  const zz=safeZoom();
+  const R=320*Math.pow(2,13-zz); // 半径约 320 米，屏幕上约 18 像素，清晰可见
+  const ptPoly=new TMap.MultiPolygon({
+    map:map, zIndex:60, styles:styles,
+    geometries:Object.keys(groups).reduce((arr,k)=>{
+      groups[k].pts.forEach(p=>{
+        arr.push({id:'p'+arr.length,styleId:k,paths:[circleRing(p.lng,p.lat,R)]});
+      });
+      return arr;
+    },[])
+  });
+  window.__tmapPoly=ptPoly;
+
+  // 6) 点位名称标签（HTML 覆盖层，自算像素位置）
+  //    约略点（exact=false）共用同一个城市中心坐标，这里给它做"视觉散开"：
+  //    在城市周边按序分配不同方位的小偏移，避免几个标签完全叠在一起。
+  //    注意：只影响标签显示位置，GeoJSON 导出的坐标仍保持原样。
+  const approxOffsets=[[-0.018,0.012],[0.016,0.014],[-0.014,-0.014],[0.014,-0.016],[0,0.020],[-0.020,-0.004],[0.020,0.002]];
+  let approxSeq=0;
+  all.forEach((p,idx)=>{
+    const c=wgs84ToGcj02(p.lng,p.lat);
+    const node=document.createElement('div');
+    const isMention=p.source==='mention';
+    let cls='map-label ';
+    if(isMention){
+      cls+= p.stance==='neg'?'mneg':(p.stance==='pos'?'mpos':'mneu');
+    }else{
+      cls+= 'd'+(((p.day-1)%6)+1);
+    }
+    if(p.exact===false) cls+=' approx';
+    node.className=cls;
+    node.textContent=(isMention?'':'D'+p.day+' ')+p.name+(p.exact===false?'（约略）':'');
+    if(p.exact===false){
+      const off=approxOffsets[approxSeq%approxOffsets.length];approxSeq++;
+      node.dataset.lng=(c[0]+off[0]).toFixed(6);
+      node.dataset.lat=(c[1]+off[1]).toFixed(6);
+      node.dataset.approx='1';
+    }else{
+      node.dataset.lng=c[0];node.dataset.lat=c[1];
+    }
+    node.dataset.idx=idx;
+    node.title=p.name;
+    node.onclick=()=>{
+      info.setContent(buildPinInfo(p));info.setPosition(L(p.lng,p.lat));info.open();
+      try{const z2=map.getZoom();if(z2<14)map.setZoom(15);map.setCenter(L(p.lng,p.lat));}catch(e){}
+    };
+    labelLayer.appendChild(node);
+  });
+
+  // 7) 点位点击弹详情
+  ptPoly.on('click',evt=>{
+    const g=evt.geometry;if(!g||g.id==null)return;
+    const idx=parseInt(String(g.id).replace('p',''),10);if(isNaN(idx))return;
+    const p=all[idx];if(!p)return;
+    info.setContent(buildPinInfo(p));info.setPosition(L(p.lng,p.lat));info.open();
+    try{const z2=map.getZoom();if(z2<14)map.setZoom(15);map.setCenter(L(p.lng,p.lat));}catch(e){}
+  });
+
+  // 6) 视野自适应：按点位分布算缩放，保证各点之间能分开（不挤成一坨）
+  if(wgsBounds){
+    const sw=L(wgsBounds[0],wgsBounds[1]),ne=L(wgsBounds[2],wgsBounds[3]);
+    try{map.fitBounds(new TMap.LatLngBounds(sw,ne),{padding:60});}catch(e){}
+    // fitBounds 会把区间内的点全部压到一起；这里按"最小点间距"再放大一级，
+    // 让相邻的两个点之间至少有约 60 像素的距离，肉眼能分辨。
+    try{
+      let minKm=Infinity;
+      for(let i=0;i<all.length;i++){
+        for(let j=i+1;j<all.length;j++){
+          const d=geoDistanceKm([all[i].lng,all[i].lat],[all[j].lng,all[j].lat]);
+          if(d<minKm) minKm=d;
+        }
+      }
+      if(isFinite(minKm) && minKm>0){
+        // 需要 60 像素容纳 minKm；米/像素 = 156543*cos(lat)/2^zoom
+        const latC=(wgsBounds[1]+wgsBounds[3])/2;
+        const mpp=156543.03392*Math.cos(latC*Math.PI/180);
+        const needZoom=Math.log2(mpp*minKm/60);
+        const z0=map.getZoom();
+        if(needZoom>z0) map.setZoom(Math.min(17,Math.round(needZoom)));
+      }
+    }catch(e){}
+  }
+  // 视野调整完成后同步标签位置
+  setTimeout(syncLabels,60);
+  setTimeout(syncLabels,400);
+
+  // 6) 地图平移/缩放时实时同步标签位置
+  try{
+    map.on('move',()=>syncLabels());
+    map.on('zoom',()=>syncLabels());
+    map.on('dragmove',()=>syncLabels());
+  }catch(e){}
+  // 全屏切换后尺寸变化，也需要重算
+  window.__syncMapLabels=syncLabels;
+
+  // 5) 列表点击定位
+  window.__tmapAll=all;
+  document.querySelectorAll('.pin-item').forEach(item=>{
+    item.onclick=()=>{
+      const i=item.dataset.i!==undefined?parseInt(item.dataset.i,10):-1;
+      const mi=item.dataset.m!==undefined?parseInt(item.dataset.m,10):-1;
+      const target=i>=0?pins[i]:(mi>=0?mentions[mi]:null);
+      if(target&&window.__tmap){
+        const c=wgs84ToGcj02(target.lng,target.lat);
+        map.setCenter(new TMap.LatLng(c[1],c[0]));
+        map.setZoom(15);
+      }
+    };
+  });
+}
+
+/* 列表点选定位（Leaflet 用） */
+function bindPinListClicks(all,mode){
+  document.querySelectorAll('.pin-item').forEach(item=>{
+    item.onclick=()=>{
+      const i=item.dataset.i!==undefined?parseInt(item.dataset.i,10):-1;
+      const mi=item.dataset.m!==undefined?parseInt(item.dataset.m,10):-1;
+      const p=i>=0?all[i]:(mi>=0?all[all.length-1]:null);
+      if(p&&window.__map) window.__map.setView([p.lat,p.lng],15);
+    };
+  });
+}
+
+/* 无网络/地图库不可用时的兜底：SVG 按经纬度画散点与连线 */
+function renderFallbackMap(el,pins,r){
+  const lats=pins.map(p=>p.lat),lngs=pins.map(p=>p.lng);
+  const minLat=Math.min(...lats)-0.01,maxLat=Math.max(...lats)+0.01;
+  const minLng=Math.min(...lngs)-0.01,maxLng=Math.max(...lngs)+0.01;
+  const W=800,H=340,PAD=40;
+  const px=lng=>PAD+(lng-minLng)/(maxLng-minLng||1)*(W-2*PAD);
+  const py=lat=>H-PAD-(lat-minLat)/(maxLat-minLat||1)*(H-2*PAD);
+  const colors=['#2563eb','#0891b2','#f59e0b','#16a34a','#9333ea','#dc2626'];
+  const byDay={};pins.forEach(p=>{if(p.day)(byDay[p.day]=byDay[p.day]||[]).push(p);});
+  let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" style="background:#e0f2fe;font-family:inherit">`;
+  for(let i=0;i<=4;i++){
+    const y=PAD+i*(H-2*PAD)/4;
+    svg+=`<line x1="${PAD}" y1="${y}" x2="${W-PAD}" y2="${y}" stroke="#bae6fd" stroke-width="1"/>`;
+  }
+  Object.keys(byDay).forEach(d=>{
+    const ps=byDay[d];
+    if(ps.length>=2){
+      svg+=`<polyline points="${ps.map(p=>px(p.lng)+','+py(p.lat)).join(' ')}" fill="none" stroke="${colors[(parseInt(d)-1)%6]}" stroke-width="2.5" opacity="0.7"/>`;
+    }
+  });
+  pins.forEach(p=>{
+    const c=p.source==='mention'?(p.stance==='neg'?'#dc2626':p.stance==='pos'?'#16a34a':'#94a3b8'):colors[((p.day||1)-1)%6];
+    svg+=`<circle cx="${px(p.lng)}" cy="${py(p.lat)}" r="6" fill="${c}" stroke="#fff" stroke-width="2"/>`;
+    svg+=`<text x="${px(p.lng)+9}" y="${py(p.lat)+4}" font-size="11" fill="#0f172a">${p.source==='mention'?'':('D'+p.day+' ')}${String(p.name).replace(/[&<>]/g,'')}</text>`;
+  });
+  svg+=`</svg>`;
+  el.innerHTML=svg;
+  el.style.height='340px';
+}
+
+/* 生成纯文本攻略（复制/下载共用） */
+function guideToText(r){
+  const lines=[];
+  lines.push('【'+r.destination+' '+r.days+' 天行程攻略】');
+  lines.push('时间：'+(r.timeWindow||'未明确'));
+  lines.push('同行：'+(r.companions.join('、')||'未明确'));
+  lines.push('预算：'+(r.budget||'未明确'));
+  lines.push('偏好：'+(r.preferences.join('、')||'未明确'));
+  lines.push('置信度：'+Math.round((r.confidence||0.75)*100)+'%');
+  lines.push('');
+  // 住宿与预算
+  const bg=buildBudget(r);
+  lines.push('【住宿推荐】'+bg.stay.areas.join(' / ')+'（'+bg.nights+' 晚）');
+  bg.stayTypes.forEach(t=>lines.push('  · '+t.label+'：'+money(t.price)+'/晚，'+bg.nights+' 晚约 '+money(t.total)+'　'+t.desc));
+  lines.push('【花费预算 · 人均估算】');
+  lines.push('  游玩/门票/体验：'+money(bg.perPerson.items));
+  lines.push('  餐饮：'+money(bg.perPerson.meals));
+  lines.push('  市内交通：'+money(bg.perPerson.travel));
+  lines.push('  住宿（舒适型）：'+money(bg.stayTypes[1].total));
+  lines.push('  合计（人均）：'+money(bg.perPerson.days+bg.stayTypes[1].total));
+  lines.push('');
+  (r.itinerary||[]).forEach(d=>{
+    lines.push('Day '+d.day+' · '+d.title);
+    const dc=bg.days.find(x=>x.day===d.day);
+    if(d.summary) lines.push('  今日：游玩 '+fmtDur(d.summary.playMin)+' · 通行 '+fmtDur(d.summary.travelMin)+' · 花费约 '+money(dc?dc.total:0));
+    (d.schedule||[]).forEach(s=>{
+      lines.push('  '+(s.type==='改天'?'[建议改天]':s.start+'–'+s.end)+'  '+s.name+'（停留 '+fmtDur(s.durMin)+'）'+(s.type==='用餐'?'':' ['+s.type+']'+(s.type!=='改天'?' 约'+money(itemCost(s)):'')));
+      if(s.desc) lines.push('      '+s.desc);
+      if(s.travelNext) lines.push('      ↳ 通行：'+s.travelNext);
+    });
+    if(!d.schedule) (d.acts||[]).forEach(a=>lines.push('  - '+a.name+(a.type?' ['+a.type+']':'')));
+    if(d.meal) lines.push('  '+d.meal);
+    if(d.tip) lines.push('  提示：'+d.tip);
+    lines.push('');
+  });
+  lines.push('聊天里提到的全部地点/景点/事件：');
+  (r.mentions||[]).forEach(m=>{
+    const k=m.kind==='city'?'城市':m.kind==='spot'?'景点':'事件';
+    const st=m.stance==='pos'?'倾向':m.stance==='neg'?'否决':'提及';
+    lines.push('  · '+m.name+' ['+k+'/'+st+']'+(m.count>1?' ×'+m.count:'')+(m.quote?'  原话：'+m.quote:''));
+  });
+  lines.push('');
+  lines.push('地图点位（经纬度）：');
+  extractPins(r).forEach(p=>lines.push('  D'+p.day+' '+p.name+'  ['+p.lng+','+p.lat+']  '+p.time+(p.exact===false?'  （城市中心约略位置，精确点未核实）':'')));
+  extractMentionPins(r).forEach(p=>lines.push('  [聊天提及/'+p.type+'/'+p.stance+'] '+p.name+'  ['+p.lng+','+p.lat+']'));
+  lines.push('— 由聊天记录攻略分析器生成 —');
+  return lines.join('\n');
+}
+
+/* 复制到剪贴板 */
+async function copyGuide(r){
+  const text=guideToText(r);
+  try{
+    await navigator.clipboard.writeText(text);
+    toast('攻略已复制到剪贴板');
+  }catch(e){
+    // 兼容 file:// 下剪贴板 API 受限的情况
+    const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);
+    ta.select();document.execCommand('copy');document.body.removeChild(ta);toast('攻略已复制');
+  }
+}
+
+/* 下载为 txt */
+function downloadGuide(r){
+  const blob=new Blob([guideToText(r)],{type:'text/plain;charset=utf-8'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download=r.destination+'-'+r.days+'天攻略.txt';
+  a.click();URL.revokeObjectURL(a.href);
+  toast('攻略已下载');
+}
+
+/* 轻量提示 */
+function toast(msg){
+  let t=document.getElementById('toast');
+  if(!t){t=document.createElement('div');t.id='toast';
+    t.style.cssText='position:fixed;left:50%;bottom:32px;transform:translateX(-50%);background:#0f172a;color:#fff;padding:10px 18px;border-radius:10px;font-size:13px;z-index:99;box-shadow:0 8px 24px rgba(0,0,0,.2)';
+    document.body.appendChild(t);}
+  t.textContent=msg;t.style.opacity='1';
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer=setTimeout(()=>{t.style.opacity='0';},2000);
+}
+
+/* -------------------- 手动选点生成 -------------------- */
+/* 把用户在表单里选的目的地/天数/偏好，构造成与本地分析同构的结果对象，
+ * 然后复用同一套行程生成、渲染和导出逻辑。 */
+function buildManualResult(){
+  const dest=document.getElementById('manualDest').value.trim();
+  if(!dest){toast('请填写或点选目的地');return null;}
+  const days=Math.max(1,Math.min(15,parseInt(document.getElementById('manualDays').value,10)||3));
+  const time=document.getElementById('manualTime').value.trim();
+  const comp=document.getElementById('manualCompanions').value.trim();
+  const budget=document.getElementById('manualBudget').value.trim();
+  const prefs=[...document.querySelectorAll('.pref-chip.sel')].map(e=>e.dataset.pref);
+  return {
+    destination:dest, days:days, daysNote:'', timeWindow:time,
+    companions: comp?comp.split(/[、,，\s]+/).filter(Boolean):[],
+    budget:budget, preferences:prefs.length?prefs:['休闲放松'],
+    evidence:[], alternatives:[], confidence:1, itinerary:[],
+    mode:'手动指定', manual:true,
+    raw:'目的地：'+dest+'；天数：'+days+'天'
+  };
+}
+
+/* 执行手动生成：先本地出框架，若开启 AI 则再请求增强 */
+async function runManual(){
+  const r=buildManualResult();
+  if(!r) return;
+  const btn=document.getElementById('genBtn');
+  btn.disabled=true;
+  const panel=document.getElementById('resultContent');
+  document.getElementById('emptyState').style.display='none';
+  panel.style.display='block';
+  panel.innerHTML='<div class="loading"><div class="spinner"></div>正在生成 '+esc(r.destination)+' 的 '+r.days+' 天攻略…</div>';
+
+  r.itinerary=generateItinerary(r);
+
+  if(document.getElementById('useAI').checked){
+    // 把明确需求写成"伪聊天记录"交给同一个 AI 通道，得到更细的行程
+    const fakeChat='我们决定去'+r.destination+'玩'+r.days+'天。'+
+      (r.timeWindow?'时间：'+r.timeWindow+'。':'')+
+      (r.companions.length?'同行：'+r.companions.join('、')+'。':'')+
+      (r.budget?'预算：'+r.budget+'。':'')+
+      '偏好：'+r.preferences.join('、')+'。';
+    try{
+      const enhanced=await analyzeWithAI(fakeChat,r);
+      enhanced.manual=true;
+      enhanced.mode='手动指定';
+      renderResult(enhanced);
+      toast('AI 攻略生成完成');
+    }catch(e){
+      renderResult(r);
+      toast('AI 调用失败，已用本地攻略：'+e.message);
+    }
+  }else{
+    setTimeout(()=>{renderResult(r);toast('攻略已生成');},220);
+  }
+  btn.disabled=false;
+}
+
+/* -------------------- ⑥ AI 增强通道 -------------------- */
+/* 读取本地设置 */
+function loadSettings(){
+  try{
+    const s=JSON.parse(localStorage.getItem('guide_ai_settings')||'{}');
+    document.getElementById('apiUrl').value=s.apiUrl||'https://api.openai.com/v1/chat/completions';
+    document.getElementById('apiModel').value=s.apiModel||'gpt-4o-mini';
+    document.getElementById('apiKey').value=s.apiKey||'';
+    document.getElementById('useAI').checked=!!s.useAI;
+    const tmapKeyEl=document.getElementById('tmapKey');
+    // 默认 Key 来自本机 config.local.js（window.TMAP_KEY_DEFAULT），该文件不进仓库；
+    // 公开部署时不会带任何 Key，首次打开在设置里自行填写即可。
+    if(tmapKeyEl) tmapKeyEl.value=s.tmapKey||(window.TMAP_KEY_DEFAULT||'');
+    const gisUrlEl=document.getElementById('gisUrl');
+    if(gisUrlEl) gisUrlEl.value=s.gisUrl||'http://127.0.0.1:8000';
+  }catch(e){}
+}
+function saveSettings(){
+  const tmapKeyEl=document.getElementById('tmapKey');
+  const gisUrlEl=document.getElementById('gisUrl');
+  localStorage.setItem('guide_ai_settings',JSON.stringify({
+    apiUrl:document.getElementById('apiUrl').value.trim(),
+    apiModel:document.getElementById('apiModel').value.trim(),
+    apiKey:document.getElementById('apiKey').value.trim(),
+    useAI:document.getElementById('useAI').checked,
+    tmapKey:tmapKeyEl?tmapKeyEl.value.trim():'',
+    gisUrl:gisUrlEl?gisUrlEl.value.trim():'http://127.0.0.1:8000'
+  }));
+}
+
+/* 调用大模型做增强分析。
+ * 把聊天记录 + 本地分析结果一起发给模型，要求返回结构化 JSON。
+ * 兼容 OpenAI / DeepSeek / Kimi 等 OpenAI 格式接口。 */
+async function analyzeWithAI(raw,localResult){
+  const url=document.getElementById('apiUrl').value.trim()||'https://api.openai.com/v1/chat/completions';
+  const model=document.getElementById('apiModel').value.trim()||'gpt-4o-mini';
+  const key=document.getElementById('apiKey').value.trim();
+  if(!key) throw new Error('请先填写 API Key');
+
+  const systemPrompt='你是一个旅行规划助手。请从聊天记录中判断他们最终决定去哪里玩、玩几天，并生成行程。只返回严格 JSON，不要任何多余文字。JSON 格式：{"destination":"主目的地","days":数字,"timeWindow":"时间","companions":["同行人"],"preferences":["偏好"],"budget":"预算","confidence":0到1,"itinerary":[{"day":1,"title":"标题","acts":[{"name":"活动","type":"景点/美食/交通/自由"}],"meal":"餐饮建议","tip":"提示"}],"evidence":[{"type":"pos/neg/time/info","text":"原话"}],"alternatives":[{"name":"其他方案"}]}';
+
+  const userContent='聊天记录：\n'+raw.slice(0,12000)+'\n\n本地规则的初步判断（仅供参考，可纠正）：\n'+JSON.stringify({destination:localResult.destination,days:localResult.days,timeWindow:localResult.timeWindow,preferences:localResult.preferences,candidates:localResult.candidates||[]})+(localResult.candidates&&localResult.candidates.length?'\n\n注意：用户已指定候选地点，请只在 ['+localResult.candidates.join('、')+'] 中做最终决定。':'');
+
+  const resp=await fetch(url,{
+    method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+    body:JSON.stringify({
+      model,
+      messages:[{role:'system',content:systemPrompt},{role:'user',content:userContent}],
+      temperature:0.2
+    })
+  });
+  if(!resp.ok) throw new Error('接口返回 '+resp.status+' '+resp.statusText);
+  const data=await resp.json();
+  let content=data.choices?.[0]?.message?.content||'';
+  // 去掉可能的代码块包裹
+  content=content.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+  const ai=JSON.parse(content);
+  // 合并：AI 结果覆盖本地，但保留必要字段
+  return {
+    destination:ai.destination||localResult.destination,
+    days:Number(ai.days)||localResult.days,
+    daysNote:'AI 判断',
+    timeWindow:ai.timeWindow||localResult.timeWindow,
+    companions:ai.companions||localResult.companions,
+    preferences:ai.preferences||localResult.preferences,
+    budget:ai.budget||localResult.budget,
+    confidence:Number(ai.confidence)||0.9,
+    evidence:ai.evidence||localResult.evidence,
+    alternatives:ai.alternatives||localResult.alternatives,
+    itinerary:(ai.itinerary&&ai.itinerary.length)?ai.itinerary:localResult.itinerary,
+    mentions:localResult.mentions||[], candidates:localResult.candidates||[],
+    mode:'AI 增强',raw:raw
+  };
+}
+
+/* -------------------- ⑦ 事件绑定 -------------------- */
+
+/* 执行分析（统一入口） */
+async function runAnalysis(){
+  const raw=document.getElementById('chatInput').value.trim();
+  if(!raw){toast('请先粘贴聊天记录');return;}
+  const btn=document.getElementById('analyzeBtn');
+  btn.disabled=true;
+  const panel=document.getElementById('resultContent');
+  document.getElementById('emptyState').style.display='none';
+  panel.style.display='block';
+  panel.innerHTML='<div class="loading"><div class="spinner"></div>正在分析聊天记录…</div>';
+
+  // 读取聊天模式下用户指定的候选地点（多个用逗号分隔）
+  const pinRaw=document.getElementById('pinDest').value.trim();
+  const candidates=pinRaw?pinRaw.split(/[,，、\s]+/).filter(Boolean):[];
+
+  // 第一步：始终跑本地分析（快、离线可用）
+  const local=analyzeLocally(raw,candidates);
+
+  // 第二步：如开启 AI，再请求增强
+  const useAI=document.getElementById('useAI').checked;
+  if(useAI){
+    try{
+      const enhanced=await analyzeWithAI(raw,local);
+      renderResult(enhanced);
+      toast('AI 增强分析完成');
+    }catch(e){
+      renderResult(local);
+      toast('AI 调用失败，已用本地结果：'+e.message);
+      const n=document.createElement('div');
+      n.className='notice err';
+      n.textContent='AI 增强失败：'+e.message+'。常见原因：Key 无效、接口地址不匹配、或浏览器跨域限制。已自动回退到本地分析。';
+      panel.insertBefore(n,panel.firstChild);
+    }
+  }else{
+    // 给一点延迟让加载态可见
+    setTimeout(()=>{renderResult(local);toast('分析完成');},260);
+  }
+  btn.disabled=false;
+}
+
+/* 示例聊天记录（带昵称时间的微信风格） */
+const DEMO_TEXT=`小林 20:15: 快放假了，咱们出去玩吧
+阿May 20:16: 好啊！我早就想出去了
+小林 20:16: 去哪玩呢，我想去成都吃火锅看大熊猫
+阿May 20:17: 成都不错，不过上次不是说想去重庆吗
+小林 20:18: 重庆也行，但我更想吃成都的串串，还想拍照打卡
+阿May 20:18: 哈哈那就成都吧，我也想去看大熊猫，带爸妈一起去
+小林 20:19: 玩几天合适？
+阿May 20:20: 三天两晚吧，请一天假就够了，正好五一下旬
+小林 20:20: 预算人均2000以内应该够
+阿May 20:21: 还要吃好吃的，晚上去看夜景
+小林 20:22: 行，那就这么定了，成都三天两晚！我去做攻略`;
+
+/* 初始化 */
+document.addEventListener('DOMContentLoaded',()=>{
+  loadSettings();
+
+  /* ---- 双模式切换：聊天记录分析 / 直接选地点 ---- */
+  document.querySelectorAll('.tab').forEach(tab=>{
+    tab.onclick=()=>{
+      document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
+      document.querySelectorAll('.mode').forEach(m=>m.classList.remove('active'));
+      tab.classList.add('active');
+      document.getElementById('mode'+(tab.dataset.mode==='chat'?'Chat':'Manual')).classList.add('active');
+    };
+  });
+
+  /* ---- 动态生成城市快捷按钮 ---- */
+  const cityChips=document.getElementById('cityChips');
+  Object.keys(CITY_DB).forEach(city=>{
+    const b=document.createElement('span');
+    b.className='city-chip'; b.textContent=city; b.dataset.city=city;
+    b.onclick=()=>{
+      document.getElementById('manualDest').value=city;
+      cityChips.querySelectorAll('.city-chip').forEach(x=>x.classList.remove('sel'));
+      b.classList.add('sel');
+    };
+    cityChips.appendChild(b);
+  });
+  document.getElementById('manualDest').addEventListener('input',()=>{
+    cityChips.querySelectorAll('.city-chip').forEach(x=>x.classList.remove('sel'));
+  });
+
+  /* ---- 聊天模式：候选地点 chip（多选，与聊天记录一起参与决策） ---- */
+  const pinChips=document.getElementById('pinCityChips');
+  const pinInput=document.getElementById('pinDest');
+  function syncPinChips(){
+    const picked=pinInput.value.split(/[,，、\s]+/).filter(Boolean);
+    pinChips.querySelectorAll('.city-chip').forEach(x=>x.classList.toggle('sel',picked.includes(x.dataset.city)));
+  }
+  Object.keys(CITY_DB).forEach(city=>{
+    const b=document.createElement('span');
+    b.className='city-chip'; b.textContent=city; b.dataset.city=city;
+    b.onclick=()=>{
+      let picked=pinInput.value.split(/[,，、\s]+/).filter(Boolean);
+      if(picked.includes(city)) picked=picked.filter(c=>c!==city);
+      else picked.push(city);
+      pinInput.value=picked.join(', ');
+      syncPinChips();
+    };
+    pinChips.appendChild(b);
+  });
+  pinInput.addEventListener('input',syncPinChips);
+
+  /* ---- 动态生成偏好多选按钮（取自偏好规则表） ---- */
+  const prefChips=document.getElementById('prefChips');
+  Object.keys(PREF_RULES).forEach(pref=>{
+    const b=document.createElement('span');
+    b.className='pref-chip'; b.textContent=pref; b.dataset.pref=pref;
+    b.onclick=()=>b.classList.toggle('sel');
+    prefChips.appendChild(b);
+  });
+
+  /* ---- 天数快捷按钮 ---- */
+  document.querySelectorAll('.quick-days button').forEach(b=>{
+    b.onclick=()=>{
+      document.getElementById('manualDays').value=b.dataset.d;
+      document.querySelectorAll('.quick-days button').forEach(x=>x.classList.remove('sel'));
+      b.classList.add('sel');
+    };
+  });
+  document.getElementById('manualDays').addEventListener('input',()=>{
+    const v=document.getElementById('manualDays').value;
+    document.querySelectorAll('.quick-days button').forEach(x=>x.classList.toggle('sel',x.dataset.d===v));
+  });
+
+  document.getElementById('genBtn').onclick=runManual;
+
+  document.getElementById('analyzeBtn').onclick=runAnalysis;
+  document.getElementById('demoBtn').onclick=()=>{
+    document.getElementById('chatInput').value=DEMO_TEXT;
+    toast('已填入示例聊天记录');
+  };
+  document.getElementById('clearBtn').onclick=()=>{
+    document.getElementById('chatInput').value='';
+    document.getElementById('emptyState').style.display='flex';
+    document.getElementById('resultContent').style.display='none';
+  };
+
+  // 文件选择读取
+  document.getElementById('fileInput').onchange=e=>{
+    const f=e.target.files[0];if(!f)return;
+    const reader=new FileReader();
+    reader.onload=()=>{
+      document.getElementById('chatInput').value=reader.result;
+      toast('已导入：'+f.name);
+    };
+    reader.readAsText(f,'UTF-8');
+  };
+
+  // 拖拽 txt 到文本框
+  const ta=document.getElementById('chatInput');
+  ta.addEventListener('dragover',e=>e.preventDefault());
+  ta.addEventListener('drop',e=>{
+    e.preventDefault();
+    const f=e.dataTransfer.files[0];if(!f)return;
+    const reader=new FileReader();
+    reader.onload=()=>{ta.value=reader.result;toast('已导入：'+f.name);};
+    reader.readAsText(f,'UTF-8');
+  });
+
+  // 设置变更即保存
+  ['apiUrl','apiModel','apiKey','useAI','tmapKey','gisUrl'].forEach(id=>{
+    document.getElementById(id).addEventListener('change',saveSettings);
+    document.getElementById(id).addEventListener('input',saveSettings);
+  });
+
+  // Ctrl/Cmd + Enter 快捷分析
+  ta.addEventListener('keydown',e=>{
+    if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runAnalysis();}
+  });
+});
+</script>
+</body>
+</html>

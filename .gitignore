@@ -1,0 +1,9 @@
+# 本地私有配置（含腾讯地图 Key），不提交
+config.local.js
+
+# 忽略本地缓存与临时文件
+.workbuddy/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
